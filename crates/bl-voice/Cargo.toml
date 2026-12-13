@@ -1,0 +1,22 @@
+[package]
+name = "bl-voice"
+description = "Read-aloud: Fish and system voices, sentences, synthesis queue, disk cache, playback."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "blocking", "json"] }
+serde_json = "1"
+rodio = { version = "0.23", default-features = false, features = ["playback"] }
+wsola = "0.3"
+thiserror = "2"
+
+[dev-dependencies]
+bl-epub = { path = "../bl-epub" }
+bl-core = { path = "../bl-core" }
+rusqlite = { version = "0.43", features = ["bundled"] }

@@ -1,0 +1,15 @@
+[package]
+name = "bl-store"
+description = "SQLite storage: migrations and repositories."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bl-core = { path = "../bl-core" }
+rusqlite = { version = "0.43", features = ["bundled"] }
+thiserror = "2"

@@ -1,0 +1,17 @@
+[package]
+name = "bl-ai"
+description = "Anthropic over HTTP with a claude -p fallback, and the job queue."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bl-core = { path = "../bl-core" }
+bl-epub = { path = "../bl-epub" }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "blocking", "json"] }
+serde_json = "1"
+thiserror = "2"

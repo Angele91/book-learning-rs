@@ -1,0 +1,21 @@
+[package]
+name = "bl-entities"
+description = "Entities in a book: a local GLiNER model finds mentions, which are grouped into entities with aliases and per-type thresholds."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bl-epub = { path = "../bl-epub" }
+bl-store = { path = "../bl-store" }
+gline-rs = "1.1.0"
+orp = "1"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "blocking"] }
+thiserror = "2"
+
+[dev-dependencies]
+rusqlite = { version = "0.43", features = ["bundled"] }

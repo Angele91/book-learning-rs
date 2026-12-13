@@ -1,0 +1,47 @@
+[package]
+name = "bl-app"
+description = "The gpui application: window, views, actions and keymap, i18n."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Import from the original Electron app (its library, audio cache and Fish
+# key). Off by default: that app is not public.
+legacy-import = ["dep:bl-import-legacy"]
+
+[dependencies]
+bl-core = { path = "../bl-core" }
+bl-epub = { path = "../bl-epub" }
+bl-layout = { path = "../bl-layout" }
+bl-store = { path = "../bl-store" }
+bl-ai = { path = "../bl-ai" }
+bl-entities = { path = "../bl-entities" }
+bl-voice = { path = "../bl-voice" }
+bl-import-legacy = { path = "../bl-import-legacy", optional = true }
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", features = ["font-kit", "runtime_shaders"] }
+parley = "=0.14.0"
+read-fonts = "0.47"
+imagesize = "0.15"
+rusqlite = { version = "0.43", features = ["bundled"] }
+rodio = { version = "0.23", default-features = false, features = ["playback", "wav"] }
+serde_json = "1"
+# Already built for gpui; here it reads a cover's colour for the library's band.
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+# The menu-bar icon (gpui has none): show or hide the window from anywhere.
+tray-icon = "0.28"
+
+# Used only by the M0 spikes in examples/ until the app itself needs them.
+[dev-dependencies]
+gpui = { version = "=0.3.0", features = ["test-support"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "time"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2"] }
+futures = "0.3"
+wsola = "0.3"
+woff2-patched = "0.4"
+zip = { version = "9.9", default-features = false }

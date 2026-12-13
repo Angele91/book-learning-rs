@@ -1,0 +1,55 @@
+# Push a tag like v0.2.0 to build, test and publish a release.
+# The tag must match `version` in the root Cargo.toml.
+#
+# The app is signed ad hoc (no Apple Developer account), so it is not
+# notarized: macOS asks for confirmation the first time it opens
+# (README, "Install from a release").
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    # Apple Silicon. An Intel or universal build would need a second target.
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tag matches Cargo.toml
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match Cargo.toml version $version" >&2
+            exit 1
+          fi
+
+      # rustup reads rust-toolchain.toml and installs the pinned version.
+      - name: Rust toolchain
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --workspace
+
+      - name: Bundle
+        run: NO_INSTALL=1 scripts/bundle-macos.sh
+
+      - name: Zip
+        run: |
+          zip="Book-Learning-$GITHUB_REF_NAME-macos-arm64.zip"
+          # --sequesterRsrc keeps extended attributes out of the bundle, so the
+          # signature still verifies after Finder unzips it.
+          ditto -c -k --sequesterRsrc --keepParent "target/bundle/Book Learning.app" "$zip"
+          shasum -a 256 "$zip" > "$zip.sha256"
+          echo "ZIP=$zip" >> "$GITHUB_ENV"
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" "$ZIP" "$ZIP.sha256" --title "$GITHUB_REF_NAME" --generate-notes

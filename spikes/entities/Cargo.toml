@@ -1,0 +1,13 @@
+[package]
+name = "entities-spike"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Kept out of the main workspace so its Cargo.lock is untouched.
+[workspace]
+
+[dependencies]
+bl-epub = { path = "../../crates/bl-epub" }
+gline-rs = "1.1.0"
+orp = "1"

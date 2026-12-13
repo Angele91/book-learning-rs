@@ -1,0 +1,21 @@
+[package]
+name = "bl-import-legacy"
+description = "Optional import from the original Electron app: copies its library.db, opened read-only, into this app's store."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bl-core = { path = "../bl-core" }
+bl-epub = { path = "../bl-epub" }
+bl-store = { path = "../bl-store" }
+rusqlite = { version = "0.43", features = ["bundled"] }
+thiserror = "2"
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+sha1 = "0.10"

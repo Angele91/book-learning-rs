@@ -1,0 +1,92 @@
+/* The reader's own sheet: v1's `styles/reading-surface.css`, the rules that
+   shape text. Colours are roles (`var(--page-muted)`), resolved by the theme.
+   Every selector here is scoped to the chapter body like a book's. Book rules
+   come after these in the cascade, so a book wins ties, as in v1. */
+
+body {
+  font-family: var(--reader-font);
+  font-size: var(--reader-size);
+  line-height: var(--reader-leading);
+}
+
+p {
+  margin: 0;
+  text-indent: 1.2em;
+  text-align: var(--reader-align, justify);
+}
+
+p:first-of-type,
+h1 + p,
+h2 + p,
+h3 + p,
+h4 + p,
+blockquote + p,
+hr + p,
+figure + p {
+  text-indent: 0;
+}
+
+h1, h2, h3, h4, h5, h6 {
+  font-weight: 600;
+  line-height: 1.22;
+  margin: 2.2em 0 0.8em;
+  text-indent: 0;
+  text-align: left;
+  letter-spacing: -0.01em;
+  break-after: avoid;
+}
+h1 { font-size: 1.7em; }
+h2 { font-size: 1.4em; }
+h3 { font-size: 1.18em; }
+
+blockquote {
+  margin: 1.4em 0;
+  padding-left: 1.4em;
+  border-left: 2px solid var(--page-rule);
+  color: var(--page-muted);
+  font-style: italic;
+}
+
+ul, ol {
+  margin: 1.1em 0;
+  padding-left: 1.6em;
+}
+li { margin: 0.35em 0; }
+
+img, svg {
+  display: block;
+  margin: 1.6em auto;
+}
+
+figure {
+  margin: 1.8em 0;
+  break-inside: avoid;
+}
+
+figcaption {
+  font-size: 0.84em;
+  color: var(--page-muted);
+  text-align: center;
+  text-indent: 0;
+  margin-top: 0.6em;
+}
+
+hr {
+  margin: 2.4em auto;
+  width: 40%;
+}
+
+pre {
+  font-size: 0.86em;
+  padding: 0.9em 1.1em;
+  text-indent: 0;
+}
+
+table {
+  font-size: 0.9em;
+  margin: 1.6em 0;
+}
+td, th {
+  padding: 0.4em 0.6em;
+  text-indent: 0;
+}

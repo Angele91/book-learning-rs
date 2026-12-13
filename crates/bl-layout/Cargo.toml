@@ -1,0 +1,19 @@
+[package]
+name = "bl-layout"
+description = "EPUB layer 4: styled tree to lines and pages, hit-testing and geometry."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bl-epub = { path = "../bl-epub" }
+parley = "=0.14.0"
+hyphenation = { version = "0.8", features = ["embed_all"] }
+
+[dev-dependencies]
+rusqlite = { version = "0.43", features = ["bundled"] }
+bl-core = { path = "../bl-core" }

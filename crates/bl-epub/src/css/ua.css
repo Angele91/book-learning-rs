@@ -1,0 +1,36 @@
+/* The browser defaults v1 relied on without writing them: the parts of the
+   HTML user-agent stylesheet that change how text is laid out. Lowest
+   precedence of all three sheets. */
+
+address, blockquote, center, dialog, div, figure, figcaption, footer, form,
+header, hr, legend, listing, main, p, plaintext, pre, search, xmp,
+article, aside, h1, h2, h3, h4, h5, h6, hgroup, nav, section,
+dir, dd, dl, dt, menu, ol, ul, table, caption, thead, tbody, tfoot, tr,
+details, summary, body, html { display: block; }
+
+li { display: list-item; }
+td, th { display: block; }
+
+head, script, style, link, meta, base, title, noscript, template, area { display: none; }
+
+p, dl, ol, ul, blockquote, figure, pre { margin: 1em 0; }
+dd { margin-left: 40px; }
+blockquote, figure { margin-left: 40px; margin-right: 40px; }
+
+h1 { font-size: 2em; margin: 0.67em 0; font-weight: bold; }
+h2 { font-size: 1.5em; margin: 0.83em 0; font-weight: bold; }
+h3 { font-size: 1.17em; margin: 1em 0; font-weight: bold; }
+h4 { margin: 1.33em 0; font-weight: bold; }
+h5 { font-size: 0.83em; margin: 1.67em 0; font-weight: bold; }
+h6 { font-size: 0.67em; margin: 2.33em 0; font-weight: bold; }
+
+b, strong, th { font-weight: bold; }
+i, cite, em, var, dfn, address { font-style: italic; }
+small { font-size: smaller; }
+big { font-size: larger; }
+sub { vertical-align: sub; font-size: smaller; }
+sup { vertical-align: super; font-size: smaller; }
+pre, code, kbd, samp, tt { font-family: monospace; }
+pre { white-space: pre; }
+center { text-align: center; }
+caption { text-align: center; }
