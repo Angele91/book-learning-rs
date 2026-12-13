@@ -16,7 +16,7 @@ permissions:
 jobs:
   release:
     # Apple Silicon. An Intel or universal build would need a second target.
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
