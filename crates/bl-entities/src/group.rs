@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use bl_store::entities::Mention;
+use bl_store::entities::{EntityOverride, Mention};
 
 use crate::Label;
 
@@ -32,6 +32,8 @@ pub enum Hidden {
     NotAName,
     LowConfidence { mean: f32, threshold: f32 },
     FewMentions { count: usize, min: usize },
+    /// The reader removed it as a false positive.
+    Removed,
 }
 
 const TITLES: &[&str] = &[
@@ -127,7 +129,9 @@ pub fn group(mentions: &[Mention], labels: &[Label], min_mentions: usize) -> Vec
                 Some(l) if mean < l.threshold => Some(Hidden::LowConfidence { mean, threshold: l.threshold }),
                 // A label no longer in use: kept, never highlighted.
                 None => Some(Hidden::LowConfidence { mean, threshold: 1.0 }),
-                _ if idx.len() < min_mentions => Some(Hidden::FewMentions { count: idx.len(), min: min_mentions }),
+                Some(l) if idx.len() < l.min_mentions.unwrap_or(min_mentions) => {
+                    Some(Hidden::FewMentions { count: idx.len(), min: l.min_mentions.unwrap_or(min_mentions) })
+                }
                 _ => None,
             };
             out.push(Entity {
@@ -143,6 +147,23 @@ pub fn group(mentions: &[Mention], labels: &[Label], min_mentions: usize) -> Vec
     }
     out.sort_by(|a, b| b.mentions.len().cmp(&a.mentions.len()).then(a.key.cmp(&b.key)));
     out
+}
+
+/// The reader's corrections, over what the model found: another type is
+/// always shown (the reader's word beats the thresholds), a removed entity
+/// is hidden as removed. Keys stay the model's, so a correction survives the
+/// book being processed again.
+pub fn apply_overrides(entities: &mut [Entity], overrides: &HashMap<String, EntityOverride>) {
+    for e in entities {
+        match overrides.get(&e.key) {
+            Some(EntityOverride::Removed) => e.hidden = Some(Hidden::Removed),
+            Some(EntityOverride::Label(l)) => {
+                e.label = l.clone();
+                e.hidden = None;
+            }
+            None => {}
+        }
+    }
 }
 
 #[cfg(test)]
@@ -265,5 +286,25 @@ mod tests {
         let ms = [m("Evita", "person", 0.9), m("Lenin", "person", 0.9), m("Lenin", "person", 0.9)];
         let es = group(&ms, LABELS, 1);
         assert_eq!(es[0].name, "Lenin");
+    }
+
+    #[test]
+    fn corrections_win_over_the_model() {
+        let ms: Vec<Mention> = ["Aura", "Aura", "Aura", "Madame", "Madame", "Madame", "Ninon", "Ninon", "Ninon"]
+            .iter()
+            .zip(["concept", "concept", "concept", "person", "person", "person", "person", "person", "person"])
+            .map(|(t, l)| m(t, l, if *t == "Aura" { 0.3 } else { 0.9 }))
+            .collect();
+        let mut es = group(&ms, LABELS, 3);
+        let overrides: HashMap<String, EntityOverride> = [
+            ("concept:aura".to_string(), EntityOverride::Label("work".into())),
+            ("person:ninon".to_string(), EntityOverride::Removed),
+        ]
+        .into();
+        apply_overrides(&mut es, &overrides);
+        let aura = find(&es, "concept:aura");
+        assert_eq!((aura.label.as_str(), &aura.hidden), ("work", &None), "a new type is shown, low confidence or not");
+        assert_eq!(find(&es, "person:ninon").hidden, Some(Hidden::Removed));
+        assert_eq!(find(&es, "person:madame").hidden, Some(Hidden::NotAName), "the rest as the model left them");
     }
 }

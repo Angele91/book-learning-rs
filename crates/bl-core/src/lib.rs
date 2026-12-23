@@ -2,6 +2,8 @@
 //! exercise validators, and the sentences the voice reads. No I/O.
 
 pub mod checks;
+pub mod dictionary;
+pub mod export;
 pub mod read;
 pub mod recall;
 pub mod reward;

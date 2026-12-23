@@ -12,18 +12,55 @@ use gpui::{
 
 use crate::theme::look;
 
-actions!(answer_box, [Backspace]);
+actions!(answer_box, [Backspace, Paste]);
 
 pub struct AnswerBox {
     focus: FocusHandle,
     pub content: String,
     marked: Option<Range<usize>>,
     placeholder: String,
+    /// A secret (a key): shown as dots, one line.
+    masked: bool,
+    /// One line high (the search box).
+    single_line: bool,
 }
 
 impl AnswerBox {
     pub fn new(placeholder: &str, cx: &mut Context<Self>) -> Self {
-        AnswerBox { focus: cx.focus_handle(), content: String::new(), marked: None, placeholder: placeholder.into() }
+        AnswerBox {
+            focus: cx.focus_handle(),
+            content: String::new(),
+            marked: None,
+            placeholder: placeholder.into(),
+            masked: false,
+            single_line: false,
+        }
+    }
+
+    /// For a key: what is typed or pasted is shown as dots.
+    pub fn secret(mut self) -> Self {
+        self.masked = true;
+        self
+    }
+
+    pub fn single_line(mut self) -> Self {
+        self.single_line = true;
+        self
+    }
+
+    /// ⌘V: the clipboard's text at the end (one line for a secret).
+    fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else { return };
+        let text = if self.masked {
+            text.split_whitespace().collect::<String>()
+        } else if self.single_line {
+            text.split_whitespace().collect::<Vec<_>>().join(" ")
+        } else {
+            text
+        };
+        self.marked = None;
+        self.content.push_str(&text);
+        cx.notify();
     }
 
     /// Starts from `text` (an existing note being edited).
@@ -145,14 +182,21 @@ impl Render for AnswerBox {
         let entity = cx.entity();
         let focus = self.focus.clone();
         let empty = self.content.is_empty();
-        let shown = if empty { self.placeholder.clone() } else { self.content.clone() };
+        let shown = if empty {
+            self.placeholder.clone()
+        } else if self.masked {
+            "•".repeat(self.content.chars().count().min(48))
+        } else {
+            self.content.clone()
+        };
         div()
             .key_context("AnswerBox")
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::backspace))
+            .on_action(cx.listener(Self::paste))
             .relative()
             .w_full()
-            .min_h(px(96.0))
+            .min_h(px(if self.masked || self.single_line { 44.0 } else { 96.0 }))
             .p(look().sp(12.0))
             .rounded(look().r(6.0))
             .bg(look().sunken)

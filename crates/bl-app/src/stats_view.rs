@@ -85,10 +85,18 @@ impl Focusable for StatsView {
 /// for how much of it has been read.
 pub fn chars_total(path: &str) -> i64 {
     let Ok(epub) = bl_epub::Epub::open(path) else { return 0 };
+    chapter_chars(&epub).iter().sum()
+}
+
+/// The same, chapter by chapter.
+pub fn chapter_chars(epub: &bl_epub::Epub) -> Vec<i64> {
     (0..epub.spine.len())
-        .filter_map(|i| epub.chapter(i).ok())
-        .map(|ch| bl_epub::blocks(&ch.body).iter().map(|b| b.text_len() as i64).sum::<i64>())
-        .sum()
+        .map(|i| {
+            epub.chapter(i)
+                .map(|ch| bl_epub::blocks(&ch.body).iter().map(|b| b.text_len() as i64).sum())
+                .unwrap_or(0)
+        })
+        .collect()
 }
 
 impl StatsView {

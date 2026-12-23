@@ -177,6 +177,11 @@ look! {
     done, "Hecho", 0x6bbf7a, 0x3a8a4c, 0x58844a;
     right, "Acierto", 0x7fb38a, 0x3f8a55, 0x5a8656;
     wrong, "Fallo", 0xd27d6f, 0xb54e3d, 0xa64c38;
+    entity_person, "Entidad: persona", 0xe39a7b, 0xb04a22, 0x9e4524;
+    entity_place, "Entidad: lugar", 0x72c2b2, 0x17766a, 0x357566;
+    entity_work, "Entidad: obra u organización", 0xb59be3, 0x6a44aa, 0x6a4889;
+    entity_concept, "Entidad: concepto", 0xe48fb6, 0xa5306a, 0x963760;
+    entity_technique, "Entidad: técnica", 0x9fc76b, 0x4d7a1f, 0x5a7330;
     tint, "Realce (hover)", 0xffffff, 0x000000, 0x000000;
     shade, "Sombra", 0x000000, 0x000000, 0x3b3024;
 }
@@ -200,6 +205,22 @@ pub static TOKENS: LazyLock<Vec<Token>> =
     LazyLock::new(|| COLOR_TOKENS.iter().chain(OTHER_TOKENS).copied().collect());
 
 impl Look {
+    /// The colour of entity kind `k` (its place in `bl_entities::KINDS`).
+    pub fn entity(&self, k: u8) -> Rgba {
+        match k {
+            0 => self.entity_person,
+            1 => self.entity_place,
+            2 => self.entity_work,
+            3 => self.entity_concept,
+            4 => self.entity_technique,
+            // The reader's own kinds: a fixed set of hues, by turns.
+            k => {
+                const OWN: [u32; 6] = [0xe0b04f, 0x5fb3d9, 0xd9775f, 0x8f8fe0, 0x5fd99a, 0xd95fa8];
+                hex(OWN[(k as usize - 5) % OWN.len()])
+            }
+        }
+    }
+
     /// An interface text size, scaled.
     pub fn fs(&self, n: f32) -> Pixels {
         px((n * self.text_scale).round())

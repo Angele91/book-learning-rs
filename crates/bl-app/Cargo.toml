@@ -16,6 +16,7 @@ legacy-import = ["dep:bl-import-legacy"]
 
 [dependencies]
 bl-core = { path = "../bl-core" }
+bl-dict = { path = "../bl-dict" }
 bl-epub = { path = "../bl-epub" }
 bl-layout = { path = "../bl-layout" }
 bl-store = { path = "../bl-store" }
@@ -24,16 +25,26 @@ bl-entities = { path = "../bl-entities" }
 bl-voice = { path = "../bl-voice" }
 bl-import-legacy = { path = "../bl-import-legacy", optional = true }
 gpui = "=0.3.0"
-gpui_platform = { version = "=0.3.0", features = ["font-kit", "runtime_shaders"] }
+# `wayland` and `x11` only reach the Linux backend, which opens no window without them.
+gpui_platform = { version = "=0.3.0", features = ["font-kit", "runtime_shaders", "wayland", "x11"] }
 parley = "=0.14.0"
 read-fonts = "0.47"
 imagesize = "0.15"
 rusqlite = { version = "0.43", features = ["bundled"] }
 rodio = { version = "0.23", default-features = false, features = ["playback", "wav"] }
 serde_json = "1"
+# Wikcionario: fetched from kaikki.org and unzipped as it is indexed. Both
+# already built (reqwest for bl-entities, flate2 for png).
+flate2 = "1"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "blocking"] }
 # Already built for gpui; here it reads a cover's colour for the library's band.
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+# The local UTC offset on every system. Already built for gpui.
+jiff = "0.2"
+
 # The menu-bar icon (gpui has none): show or hide the window from anywhere.
+# Not on Linux, where it needs GTK.
+[target.'cfg(not(target_os = "linux"))'.dependencies]
 tray-icon = "0.28"
 
 # Used only by the M0 spikes in examples/ until the app itself needs them.

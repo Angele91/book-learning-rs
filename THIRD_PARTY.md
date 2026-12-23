@@ -33,3 +33,30 @@ data folder the first time it runs. It is not part of this repository.
 
 - Model page and license: <https://huggingface.co/knowledgator/gliner-x-base>
   (Apache-2.0 according to its model card).
+
+## Kokoro voice and CMU dictionary (downloaded at runtime)
+
+The local voice downloads these into the data folder (`models/kokoro-82m`)
+the first time it is needed. They are not part of this repository.
+
+- Kokoro-82M by hexgrad, Apache-2.0: <https://huggingface.co/hexgrad/Kokoro-82M>.
+  The app uses the ONNX conversion and its voices from
+  <https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX> (Apache-2.0),
+  at a fixed revision.
+- The CMU Pronouncing Dictionary, Copyright (C) 1993-2015 Carnegie Mellon
+  University, BSD-style license:
+  <https://github.com/cmusphinx/cmudict/blob/master/LICENSE>. Used to turn
+  English text into phonemes.
+- Text is turned into phonemes by code in this repository
+  (`crates/bl-voice/src/kokoro/`), not by espeak-ng.
+
+## Wikcionario (downloaded at runtime)
+
+The offline dictionary downloads the text of the Spanish Wiktionary into the
+data folder and indexes it there. It is not part of this repository.
+
+- Text by the Wikcionario contributors (<https://es.wiktionary.org>),
+  CC BY-SA 4.0: <https://creativecommons.org/licenses/by-sa/4.0/>.
+- Extracted by wiktextract and published by <https://kaikki.org>. The index
+  keeps only headwords, parts of speech, up to three senses and inflected
+  forms.

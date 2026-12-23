@@ -93,7 +93,7 @@ fn rules_block(rules: &[String]) -> String {
     }
     let lines: Vec<String> = rules.iter().map(|r| format!("- {r}")).collect();
     format!(
-        "\n\nThe reader turned down earlier questions and left these rules. Follow every one:\n{}",
+        "\n\nThe reader left these rules, turning down earlier questions or noting on them while answering. Follow every one:\n{}",
         lines.join("\n")
     )
 }

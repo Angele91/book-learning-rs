@@ -1,0 +1,60 @@
+# Build, test and lint on the three systems, for every push to main and every
+# pull request.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.os }}
+    strategy:
+      # One system's failure must not hide the others'.
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      # Only Windows reads it: aws-lc-sys takes its prebuilt assembly objects
+      # instead of needing NASM.
+      AWS_LC_SYS_PREBUILT_NASM: "1"
+    steps:
+      # Git for Windows would check sources out with CRLF; tests compare text.
+      - name: Keep LF line endings
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+
+      # fontconfig, freetype: fonts. xkbcommon, xcb, wayland: gpui's windows
+      # and keyboard. asound: audio. The rest builds the C dependencies.
+      - name: Linux system packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config \
+            libasound2-dev libfontconfig-dev libfreetype-dev \
+            libwayland-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
+
+      # rustup reads rust-toolchain.toml and installs the pinned version.
+      - name: Rust toolchain
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build -p bl-app
+
+      # No display needed: the UI tests run on gpui's TestPlatform, which opens
+      # no window.
+      - name: Test
+        run: cargo test --workspace
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets

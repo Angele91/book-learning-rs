@@ -57,7 +57,21 @@ pub fn add(store: &Store, data: &Path, src: &Path, now_ms: i64) -> Result<Book, 
         spine_count: epub.spine.len() as i64,
     };
     library::upsert_book(store.conn(), &book).map_err(|e| e.to_string())?;
+    index(store, &id, &epub).map_err(|e| e.to_string())?;
     Ok(book)
+}
+
+/// Puts every block of the book in the search index.
+pub fn index(store: &Store, book_id: &str, epub: &bl_epub::Epub) -> bl_store::Result<()> {
+    store.index_blocks(book_id, &blocks(epub))
+}
+
+/// What the index holds of a book: (chapter, anchor id, text), in reading order.
+pub fn blocks(epub: &bl_epub::Epub) -> Vec<(i64, String, String)> {
+    (0..epub.spine.len())
+        .filter_map(|i| Some((i, epub.chapter(i).ok()?)))
+        .flat_map(|(i, ch)| bl_epub::blocks(&ch.body).into_iter().map(move |b| (i as i64, b.anchor_id, b.text)))
+        .collect()
 }
 
 /// The `add` command: every argument is a file. True when all were added.
@@ -87,12 +101,17 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::Write;
     use std::path::PathBuf;
 
-    fn tiny_epub(title: &str) -> Vec<u8> {
+    pub(crate) fn tiny_epub(title: &str) -> Vec<u8> {
+        tiny_epub_with(title, "<p>Hello.</p>")
+    }
+
+    /// [`tiny_epub`] with `second` as the second chapter's body.
+    pub(crate) fn tiny_epub_with(title: &str, second: &str) -> Vec<u8> {
         let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         let opts = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Stored);
@@ -111,7 +130,8 @@ mod tests {
         put("OEBPS/content.opf", opf.as_bytes());
         let page = br#"<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml"><body><p>Hello.</p></body></html>"#;
         put("OEBPS/c1.xhtml", page);
-        put("OEBPS/c2.xhtml", page);
+        let page = format!(r#"<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml"><body>{second}</body></html>"#);
+        put("OEBPS/c2.xhtml", page.as_bytes());
         put("OEBPS/cover.png", b"not really a png");
         zip.finish().unwrap().into_inner()
     }
@@ -149,6 +169,7 @@ mod tests {
         let library = store.library().unwrap();
         assert_eq!(library.len(), 1);
         assert_eq!(library[0].book, b);
+        assert_eq!(store.search_blocks("hello", Some(&b.id), 10).unwrap().len(), 2, "indexed for search");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

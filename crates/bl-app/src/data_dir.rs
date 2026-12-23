@@ -1,5 +1,6 @@
-//! Where the app keeps its data: `~/Library/Application Support/book-learning-rs`,
-//! or `BL_DATA_DIR` when it is set.
+//! Where the app keeps its data: `~/Library/Application Support/book-learning-rs`
+//! on macOS, `$XDG_DATA_HOME/book-learning-rs` (default `~/.local/share`) on
+//! Linux, `%APPDATA%\book-learning-rs` on Windows; or `BL_DATA_DIR` when set.
 //!
 //! Earlier builds used `book-learning-v2`. On the first start after the
 //! rename, that folder is moved to the new name, and the book and cover paths
@@ -18,8 +19,23 @@ const OLD_NAME: &str = "book-learning-v2";
 
 /// The data folder, moved from its old name first when needed.
 pub fn resolve() -> PathBuf {
-    let home = PathBuf::from(std::env::var("HOME").expect("HOME"));
-    resolve_from(std::env::var_os("BL_DATA_DIR"), &home)
+    resolve_for(std::env::consts::OS, |name| std::env::var_os(name))
+}
+
+/// `resolve` for `os` (`std::env::consts::OS`), reading variables from `env`.
+fn resolve_for(os: &str, env: impl Fn(&str) -> Option<OsString>) -> PathBuf {
+    let over = env("BL_DATA_DIR");
+    let home = || PathBuf::from(env("HOME").expect("HOME"));
+    match os {
+        "macos" => resolve_from(over, &home()),
+        _ if over.is_some() => over.unwrap_or_default().into(),
+        "windows" => PathBuf::from(env("APPDATA").expect("APPDATA")).join(NAME),
+        // The XDG spec: a relative or empty XDG_DATA_HOME is ignored.
+        _ => env("XDG_DATA_HOME")
+            .filter(|d| d.as_encoded_bytes().starts_with(b"/"))
+            .map_or_else(|| home().join(".local/share"), PathBuf::from)
+            .join(NAME),
+    }
 }
 
 fn resolve_from(over: Option<OsString>, home: &Path) -> PathBuf {
@@ -60,7 +76,7 @@ pub fn repoint_paths(store: &Store, data: &Path) -> rusqlite::Result<usize> {
     };
     let old = parent.join(OLD_NAME).display().to_string();
     let new = data.display().to_string();
-    let prefix = format!("{old}/");
+    let prefix = format!("{old}{}", std::path::MAIN_SEPARATOR);
     store.conn().execute(
         "UPDATE books SET
            file_path = CASE WHEN substr(file_path, 1, length(?1)) = ?1
@@ -137,6 +153,49 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    fn resolved(os: &str, vars: &[(&str, &str)]) -> PathBuf {
+        resolve_for(os, |name| {
+            vars.iter().find(|(n, _)| *n == name).map(|(_, v)| v.into())
+        })
+    }
+
+    #[test]
+    fn linux_follows_xdg() {
+        let home = ("HOME", "/home/reader");
+        let default = PathBuf::from("/home/reader").join(".local/share").join(NAME);
+        assert_eq!(resolved("linux", &[home]), default);
+        assert_eq!(resolved("linux", &[home, ("XDG_DATA_HOME", "")]), default);
+        assert_eq!(resolved("linux", &[home, ("XDG_DATA_HOME", "rel")]), default);
+        assert_eq!(
+            resolved("linux", &[home, ("XDG_DATA_HOME", "/data")]),
+            PathBuf::from("/data").join(NAME)
+        );
+    }
+
+    #[test]
+    fn windows_uses_appdata() {
+        assert_eq!(
+            resolved("windows", &[("APPDATA", "roaming")]),
+            PathBuf::from("roaming").join(NAME)
+        );
+    }
+
+    #[test]
+    fn macos_keeps_application_support() {
+        let home = temp("macos");
+        let dir = resolved("macos", &[("HOME", home.to_str().unwrap())]);
+        assert_eq!(dir, home.join("Library/Application Support").join(NAME));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn the_override_wins_on_every_system() {
+        for os in ["macos", "linux", "windows"] {
+            let vars = [("HOME", "/home/reader"), ("BL_DATA_DIR", "elsewhere")];
+            assert_eq!(resolved(os, &vars), PathBuf::from("elsewhere"), "{os}");
+        }
+    }
+
     #[test]
     fn stored_paths_follow_the_folder() {
         let store = Store::open_in_memory().unwrap();
@@ -151,13 +210,15 @@ mod tests {
             last_opened_at: None,
             spine_count: 1,
         };
+        // Written with `/`, stored with this system's separator.
+        let native = |p: String| p.replace('/', std::path::MAIN_SEPARATOR_STR);
         let s = "/home/reader/Library/Application Support";
         library::upsert_book(
             store.conn(),
             &book(
                 "a",
-                &format!("{s}/{OLD_NAME}/books/a.epub"),
-                Some(&format!("{s}/{OLD_NAME}/covers/a.jpg")),
+                &native(format!("{s}/{OLD_NAME}/books/a.epub")),
+                Some(&native(format!("{s}/{OLD_NAME}/covers/a.jpg"))),
             ),
         )
         .unwrap();
@@ -165,23 +226,23 @@ mod tests {
         // A sibling whose name only starts like the old one is not touched.
         library::upsert_book(
             store.conn(),
-            &book("c", &format!("{s}/{OLD_NAME}-other/c.epub"), None),
+            &book("c", &native(format!("{s}/{OLD_NAME}-other/c.epub")), None),
         )
         .unwrap();
 
-        let data = PathBuf::from(format!("{s}/{NAME}"));
+        let data = PathBuf::from(native(format!("{s}/{NAME}")));
         assert_eq!(repoint_paths(&store, &data).unwrap(), 1);
         assert_eq!(repoint_paths(&store, &data).unwrap(), 0, "idempotent");
         let a = store.book("a").unwrap().unwrap();
-        assert_eq!(a.file_path, format!("{s}/{NAME}/books/a.epub"));
-        assert_eq!(a.cover_path.unwrap(), format!("{s}/{NAME}/covers/a.jpg"));
+        assert_eq!(a.file_path, native(format!("{s}/{NAME}/books/a.epub")));
+        assert_eq!(a.cover_path.unwrap(), native(format!("{s}/{NAME}/covers/a.jpg")));
         assert_eq!(
             store.book("b").unwrap().unwrap().file_path,
             "/elsewhere/b.epub"
         );
         assert_eq!(
             store.book("c").unwrap().unwrap().file_path,
-            format!("{s}/{OLD_NAME}-other/c.epub")
+            native(format!("{s}/{OLD_NAME}-other/c.epub"))
         );
         // A data folder with another name (an override) changes nothing.
         assert_eq!(repoint_paths(&store, Path::new("/tmp/other")).unwrap(), 0);

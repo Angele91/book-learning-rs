@@ -91,6 +91,22 @@ pub fn current(items: &[TocItem], chapter: usize, anchor: Option<&str>) -> Optio
         .last()
 }
 
+/// `current`, with the book's own `#fragment`s in that chapter resolved
+/// first (unresolved, they all read as the chapter's start).
+pub fn current_in(epub: &Epub, items: &[TocItem], chapter: usize, anchor: Option<&str>) -> Option<usize> {
+    let resolved: Vec<TocItem> = items
+        .iter()
+        .map(|it| {
+            let mut it = it.clone();
+            if it.chapter == chapter && it.anchor.is_none() {
+                it.anchor = target_anchor(epub, &it);
+            }
+            it
+        })
+        .collect();
+    current(&resolved, chapter, anchor)
+}
+
 /// The block anchor an entry jumps to (resolving a book's own `#fragment`).
 pub fn target_anchor(epub: &Epub, item: &TocItem) -> Option<String> {
     if let Some(a) = &item.anchor {
@@ -179,5 +195,39 @@ mod tests {
         assert_eq!(current(&items, 2, Some("b0040")), Some(2));
         assert_eq!(current(&items, 1, Some("b0005")), Some(0));
         assert_eq!(current(&items, 9, None), Some(3));
+    }
+
+    /// A book's own contents point into a chapter by `#fragment`: the entry
+    /// the reader is in is the one whose fragment the page has reached, not
+    /// the chapter's last. Skipped without the reader's library.
+    #[test]
+    fn a_book_s_own_entries_inside_a_chapter_are_told_apart() {
+        let Ok(home) = std::env::var("HOME") else { return };
+        let path = format!(
+            "{home}/Library/Application Support/book-learning-rs/books/epub-f5fec35a883c2f85.epub"
+        );
+        let Ok(epub) = Epub::open(&path) else { return };
+        let items: Vec<TocItem> = epub
+            .toc
+            .iter()
+            .map(|t| TocItem {
+                label: t.label.clone(),
+                depth: t.depth as i64,
+                chapter: t.chapter_index,
+                anchor: None,
+                fragment: t.anchor.clone(),
+            })
+            .collect();
+        // A chapter with two entries or more, told apart by fragments.
+        let Some((first, second)) = items.windows(2).enumerate().find_map(|(i, w)| {
+            (w[0].chapter == w[1].chapter && w[0].fragment.is_some() && w[1].fragment.is_some()).then_some((i, i + 1))
+        }) else {
+            return;
+        };
+        let at = |i: usize| target_anchor(&epub, &items[i]).expect("the fragment resolves");
+        assert_ne!(at(first), at(second));
+        let ch = items[first].chapter;
+        assert_eq!(current_in(&epub, &items, ch, Some(&at(first))), Some(first));
+        assert_eq!(current_in(&epub, &items, ch, Some(&at(second))), Some(second));
     }
 }

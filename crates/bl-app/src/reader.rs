@@ -30,6 +30,17 @@ use crate::{
 
 use crate::theme::look;
 
+mod dictionary;
+mod entity_panel;
+mod search;
+pub(crate) use dictionary::LANGUAGE as DICTIONARY_LANGUAGE;
+pub(crate) use search::{MAX as MAX_HITS, card, chapter_name, snippet, snippet_text};
+pub use entity_panel::{
+    CancelDescription, EntitiesClose, EntitiesDescribe, EntitiesDown, EntitiesEdit, EntitiesFewerMentions, EntitiesLooser,
+    EntitiesMoreMentions, EntitiesNext, EntitiesRemove, EntitiesRetype, EntitiesStricter, EntitiesUp, SaveDescription,
+    ToggleEntityPanel,
+};
+
 actions!(
     reader,
     [
@@ -46,15 +57,23 @@ actions!(
         VoicePrevious,
         VoiceFaster,
         VoiceSlower,
+        VoiceQuieter,
+        VoiceLouder,
         VoiceStop,
         HighlightHeard,
         WriteNote,
         ToggleHighlightList,
-        EndSession
+        EndSession,
+        LeaveToLibrary,
+        StayInBook,
+        ConfirmLeaving,
+        ToggleEntities,
+        ToggleSearch
     ]
 );
+actions!(search, [SearchUp, SearchDown, SearchOpen, SearchClose]);
 actions!(note, [SaveNote, CancelNote]);
-actions!(marks, [MarksUp, MarksDown, MarksOpen, MarksDelete, MarksNote, MarksClose]);
+actions!(marks, [MarksUp, MarksDown, MarksOpen, MarksDelete, MarksNote, MarksExport, MarksClose]);
 actions!(last_page, [FinishBook, FinishAndStudy, KeepReading]);
 actions!(toc, [TocUp, TocDown, TocOpen, TocGenerate, TocClose, TocToggleRead, TocToggleSkip]);
 
@@ -75,7 +94,22 @@ const TOC_W: f32 = 360.0;
 const LONG_PAUSE: std::time::Duration = std::time::Duration::from_secs(20);
 
 
+/// Chapter, page and the viewport's size (as bits): what `hover_spots` were
+/// worked out for.
+type SpotsKey = (usize, usize, u32, u32);
+
 pub struct Reader {
+    /// Esc pressed once: the choice between ending the session and going
+    /// straight to the library is on show.
+    leaving: bool,
+    /// ⇧E: the book's entities drawn bold in their colours, with what the
+    /// legend says (the marks themselves live in the open book), and how many
+    /// chapters the detection has finished.
+    entities: Option<(crate::entity_marks::Shown, usize)>,
+    /// ⇧L: the entities panel, where the contents go.
+    entity_panel: Option<entity_panel::EntityPanel>,
+    entity_focus: FocusHandle,
+    entity_scroll: ScrollHandle,
     focus: FocusHandle,
     book: OpenBook,
     /// The library's id for this book, and the store progress is saved to.
@@ -83,6 +117,10 @@ pub struct Reader {
     store: Option<Rc<RefCell<Store>>>,
     /// The (chapter, page) last saved, so a repaint saves nothing.
     saved: Option<(usize, usize)>,
+    /// The pace in this book, as read at that (chapter, page).
+    pace: Option<((usize, usize), Option<f64>)>,
+    /// Each chapter's length, counted once there is a pace to use it with.
+    chapter_chars: Option<Vec<i64>>,
     title: String,
     chapter: usize,
     page: usize,
@@ -140,16 +178,41 @@ pub struct Reader {
     /// The note being written (`n`): which stretch, and the box.
     note_for: Option<NoteTarget>,
     note_box: gpui::Entity<crate::answer_box::AnswerBox>,
+    /// `e` in the entities panel: a description in the reader's words.
+    description_box: gpui::Entity<crate::answer_box::AnswerBox>,
+    /// The entity under the pointer while entities are drawn: its index in
+    /// the shown list, where the pointer is (in the page view), and the
+    /// chapter and page it was on.
+    hovered: Option<(usize, gpui::Point<Pixels>, usize, usize)>,
+    /// Where each drawn mention of the page is, for `hovered`: worked out
+    /// once per chapter, page and size.
+    hover_spots: Option<(SpotsKey, Vec<(bl_layout::PageRect, usize)>)>,
     /// The book's highlights (⇧H), docked where the contents go.
     marks: Option<MarksList>,
     marks_focus: FocusHandle,
     marks_scroll: ScrollHandle,
+    /// The search panel (⌘F), its box and its list.
+    search: Option<search::Search>,
+    search_box: gpui::Entity<crate::answer_box::AnswerBox>,
+    search_scroll: ScrollHandle,
+    /// The match Enter went to, lit until a page is turned: (chapter, anchor, range).
+    found: Option<(usize, String, std::ops::Range<usize>)>,
+    /// The word being defined (right click), its window, and how many have
+    /// been asked for.
+    lookup: Option<dictionary::Lookup>,
+    lookups: u64,
+    sources: dictionary::Sources,
     /// Past the last chapter that is not skipped: the book's figures and the
     /// three ways out (v1's last page). `None` while reading.
     last_page: Option<bl_store::reading::BookSummary>,
     last_focus: FocusHandle,
     /// The chapter's highlights (the chapter they were read for).
     highlights: Option<(usize, Vec<bl_store::highlights::Highlight>)>,
+    /// Catching sentences: the run of catches, the sentence flashing, and
+    /// the sounds (opened at the first catch).
+    combo: crate::plugins::catch_sentences::Combo,
+    flash: Option<(String, std::ops::Range<usize>)>,
+    catch_sounds: Option<crate::sounds::Sounds>,
     /// While the voice is paused, the sentence ← → have moved to: `h`
     /// highlights it.
     pick: Option<usize>,
@@ -225,12 +288,23 @@ impl Reader {
             .and_then(|st| st.borrow().skipped_chapters(&book_id).ok())
             .map(|s| s.into_iter().map(|c| c as usize).collect())
             .unwrap_or_default();
+        let search_box = cx.new(|cx| crate::answer_box::AnswerBox::new("Buscar en el libro…", cx).single_line());
+        cx.observe_in(&search_box, window, |this, _, window, cx| this.run_search(window, cx)).detach();
         Reader {
+            search: None,
+            search_box,
+            search_scroll: ScrollHandle::new(),
+            found: None,
+            lookup: None,
+            lookups: 0,
+            sources: Default::default(),
             focus,
             book,
             book_id,
             store,
             saved: None,
+            pace: None,
+            chapter_chars: None,
             title,
             chapter,
             page: 0,
@@ -267,10 +341,21 @@ impl Reader {
             toc_hover: None,
             note_for: None,
             note_box: cx.new(|cx| crate::answer_box::AnswerBox::new("Por qué te importa…", cx)),
+            description_box: cx.new(|cx| crate::answer_box::AnswerBox::new("Quién o qué es, en tus palabras…", cx)),
+            hovered: None,
+            hover_spots: None,
             marks: None,
             marks_focus: cx.focus_handle(),
             marks_scroll: ScrollHandle::new(),
             highlights: None,
+            combo: Default::default(),
+            flash: None,
+            catch_sounds: None,
+            leaving: false,
+            entities: None,
+            entity_panel: None,
+            entity_focus: cx.focus_handle(),
+            entity_scroll: ScrollHandle::new(),
             pick: None,
             paused_at: None,
             stretches: None,
@@ -340,6 +425,7 @@ impl Reader {
     }
 
     fn next_page(&mut self, _: &NextPage, window: &mut Window, cx: &mut Context<Self>) {
+        self.found = None;
         if self.arrow(1, window, cx) {
             return;
         }
@@ -399,10 +485,7 @@ impl Reader {
     /// is left out), three ways out, and confetti that falls once.
     fn last_page_view(&self, s: &bl_store::reading::BookSummary, cx: &mut Context<Self>) -> gpui::AnyElement {
         use gpui::AnimationExt as _;
-        let hours = {
-            let m = s.active_ms / 60_000;
-            if m >= 60 { format!("{} h {:02} min", m / 60, m % 60) } else { format!("{m} min") }
-        };
+        let hours = duration(s.active_ms / 60_000);
         let tile = |value: String, label: &'static str| {
             div()
                 .flex()
@@ -544,7 +627,7 @@ impl Reader {
 
     /// A sidebar (contents or highlights) takes room from the page.
     fn side_open(&self) -> bool {
-        self.toc.is_some() || self.marks.is_some()
+        self.toc.is_some() || self.marks.is_some() || self.entity_panel.is_some()
     }
 
     /// `n`: a note on the sentence being heard, or the one ← → chose while
@@ -615,7 +698,8 @@ impl Reader {
             return;
         }
         self.toc = None;
-        self.marks = Some(MarksList { items: Vec::new(), selected: 0 });
+        self.entity_panel = None;
+        self.marks = Some(MarksList { items: Vec::new(), selected: 0, notice: None });
         self.refresh_marks();
         // Start on the first highlight at or after where the reader is.
         if let Some(m) = &mut self.marks {
@@ -675,6 +759,37 @@ impl Reader {
             text: h.highlight.text.clone(),
         };
         self.open_note(target, window, cx);
+    }
+
+    /// `e`: asks where, and writes the book's highlights there as Markdown.
+    fn marks_export(&mut self, _: &MarksExport, window: &mut Window, cx: &mut Context<Self>) {
+        if self.marks.as_ref().is_none_or(|m| m.items.is_empty()) {
+            return;
+        }
+        let Some(store) = &self.store else { return };
+        let Ok(Some(book)) = store.borrow().book(&self.book_id) else { return };
+        let home = std::env::home_dir().unwrap_or_else(std::env::temp_dir);
+        let name = crate::export::file_name(&book.title);
+        let picked = cx.prompt_for_new_path(&home, Some(&name));
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(path))) = picked.await else { return };
+            let _ = this.update_in(cx, |this, window, cx| {
+                let size = this.page_size(window);
+                let Some(store) = &this.store else { return };
+                let written = crate::export::document(&store.borrow(), &book, &mut this.book, size)
+                    .map_err(|e| e.to_string())
+                    .and_then(|text| std::fs::write(&path, text).map_err(|e| e.to_string()));
+                if let Some(m) = &mut this.marks {
+                    let file = path.file_name().unwrap_or_default().to_string_lossy();
+                    m.notice = Some(match written {
+                        Ok(()) => format!("Guardado en {file}"),
+                        Err(e) => format!("No se pudo guardar: {e}"),
+                    });
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// The highlights list, beside the page.
@@ -739,6 +854,7 @@ impl Reader {
                 .on_action(cx.listener(Self::marks_open))
                 .on_action(cx.listener(Self::marks_delete))
                 .on_action(cx.listener(Self::marks_note))
+                .on_action(cx.listener(Self::marks_export))
                 .on_action(cx.listener(|this, _: &MarksClose, window, cx| {
                     this.toggle_highlight_list(&ToggleHighlightList, window, cx)
                 }))
@@ -785,6 +901,22 @@ impl Reader {
                         .text_color(look().muted)
                         .child("↑ ↓ elegir · Enter ir · n nota · ⌫ quitar · Esc cerrar"),
                 )
+                .when(!m.items.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .id("marks-export")
+                            .text_size(look().fs(13.0))
+                            .text_color(look().accent)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                // Not a click on the page underneath.
+                                cx.stop_propagation();
+                                this.marks_export(&MarksExport, window, cx)
+                            }))
+                            .child("Exportar a Markdown (e)"),
+                    )
+                })
+                .children(m.notice.clone().map(|n| div().text_size(look().fs(12.0)).text_color(look().muted).child(n)))
                 .into_any_element(),
         )
     }
@@ -855,7 +987,37 @@ impl Reader {
         self.current(window);
     }
 
-    fn back(&mut self, _: &Back, _: &mut Window, cx: &mut Context<Self>) {
+    /// Esc: first the choice (end the session, or the library); Esc again
+    /// goes to the library.
+    fn back(&mut self, _: &Back, window: &mut Window, cx: &mut Context<Self>) {
+        // A click on the page takes the keys from the search box: Esc still closes it.
+        if self.search.is_some() {
+            self.close_search(window, cx);
+            return;
+        }
+        if self.lookup.take().is_some() {
+            cx.notify();
+            return;
+        }
+        if !self.leaving {
+            self.leaving = true;
+            cx.notify();
+            return;
+        }
+        self.close_book(cx);
+    }
+
+    /// `b` while choosing: the book closes and the library shows, no summary.
+    fn leave_to_library(&mut self, _: &LeaveToLibrary, _: &mut Window, cx: &mut Context<Self>) {
+        if self.leaving {
+            self.close_book(cx);
+        } else {
+            cx.propagate();
+        }
+    }
+
+    fn close_book(&mut self, cx: &mut Context<Self>) {
+        self.leaving = false;
         if let Some(v) = &mut self.voice {
             v.stop();
         }
@@ -866,9 +1028,72 @@ impl Reader {
         cx.emit(CloseBook);
     }
 
+    /// Esc's choice, over the page: end the session (its summary, then its
+    /// questions) or go straight to the library.
+    fn leaving_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let option = |id: &'static str, label: &'static str, key: &'static str, main: bool| {
+            div()
+                .id(id)
+                .flex()
+                .justify_between()
+                .gap(look().sp(24.0))
+                .px(look().sp(16.0))
+                .py(look().sp(10.0))
+                .rounded(look().r(6.0))
+                .border_1()
+                .border_color(if main { look().accent } else { look().rule })
+                .when(main, |d| d.bg(look().accent.alpha(0.12)))
+                .text_size(look().fs(15.0))
+                .text_color(look().text)
+                .hover(|d| d.bg(look().tint.alpha(0.06)))
+                .cursor_pointer()
+                .child(label)
+                .child(div().text_color(look().muted).child(key))
+        };
+        div()
+            .id("leaving")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(look().shade.alpha(0.45))
+            .occlude()
+            .on_click(cx.listener(|this, _, window, cx| this.stay_in_book(&StayInBook, window, cx)))
+            .child(
+                div()
+                    .id("leaving-card")
+                    .flex()
+                    .flex_col()
+                    .gap(look().sp(8.0))
+                    .p(look().sp(20.0))
+                    .w(px(360.0))
+                    .rounded(look().r(10.0))
+                    .bg(look().raised)
+                    .border_1()
+                    .border_color(look().rule)
+                    // A click on the card is not a click outside it.
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(div().text_size(look().fs(17.0)).text_color(look().text).child("¿Cerrar el libro?"))
+                    .child(
+                        option("leave-end", "Terminar sesión y repasar", "Enter", true)
+                            .on_click(cx.listener(|this, _, window, cx| this.end_session(&EndSession, window, cx))),
+                    )
+                    .child(
+                        option("leave-library", "Ir a la biblioteca", "b · Esc", false)
+                            .on_click(cx.listener(|this, _, _, cx| this.close_book(cx))),
+                    )
+                    .child(
+                        option("leave-stay", "Seguir leyendo", "s", false)
+                            .on_click(cx.listener(|this, _, window, cx| this.stay_in_book(&StayInBook, window, cx))),
+                    ),
+            )
+    }
+
     /// «Terminar sesión» (`e`): the book closes as with Esc, and the app is
     /// told what this session read, for its summary and its exercises.
     fn end_session(&mut self, _: &EndSession, _: &mut Window, cx: &mut Context<Self>) {
+        self.leaving = false;
         let partial = self.partial_stretch();
         let active_ms = self.measure.as_ref().map_or(0, |m| m.sitting.active_ms);
         if let Some(v) = &mut self.voice {
@@ -894,6 +1119,127 @@ impl Reader {
             heard_text: self.heard_text(),
         };
         cx.emit(SessionEnded(report));
+    }
+
+    /// Enter while choosing: «Terminar sesión».
+    fn confirm_leaving(&mut self, _: &ConfirmLeaving, window: &mut Window, cx: &mut Context<Self>) {
+        if self.leaving {
+            self.end_session(&EndSession, window, cx);
+        } else {
+            cx.propagate();
+        }
+    }
+
+    /// `s` (or a click on the page) while choosing: back to the book.
+    fn stay_in_book(&mut self, _: &StayInBook, _: &mut Window, cx: &mut Context<Self>) {
+        if self.leaving {
+            self.leaving = false;
+            cx.notify();
+        } else {
+            cx.propagate();
+        }
+    }
+
+    /// ⇧E: the book's entities, drawn or put away. The page keeps its place:
+    /// bold type moves lines, so the chapter is laid out again.
+    fn toggle_entities(&mut self, _: &ToggleEntities, _: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_anchor.is_none()
+            && let Some(layout) = self.book.cached(self.chapter)
+            && let Some(page) = layout.pages.get(self.page)
+        {
+            self.pending_anchor = page.lines.iter().find_map(|l| layout.blocks[l.block].anchor.clone());
+        }
+        if self.entities.take().is_some() {
+            self.book.set_marks(None);
+            self.entity_panel = None;
+        } else {
+            self.reload_entities();
+        }
+        cx.notify();
+    }
+
+    /// The book's entities read again (opened, or a correction made) and
+    /// drawn.
+    fn reload_entities(&mut self) {
+        self.hover_spots = None;
+        self.hovered = None;
+        let (mentions, overrides, descriptions, done, labels) = self
+            .store
+            .as_ref()
+            .map(|s| {
+                let s = s.borrow();
+                let custom = bl_entities::custom_labels(&s).unwrap_or_default();
+                let signature = bl_entities::labels_signature(&bl_entities::model_labels(&custom));
+                (
+                    s.entity_mentions(&self.book_id).unwrap_or_default(),
+                    s.entity_overrides(&self.book_id).unwrap_or_default(),
+                    s.entity_descriptions(&self.book_id).unwrap_or_default(),
+                    s.entity_chapters_done(&self.book_id, bl_entities::model::MODEL_ID, &signature).map_or(0, |d| d.len()),
+                    bl_entities::all_kinds(&s).unwrap_or_else(|_| bl_entities::kinds(&custom)),
+                )
+            })
+            .unwrap_or_default();
+        let mut shown = crate::entity_marks::build(mentions, overrides, &labels, bl_entities::MIN_MENTIONS);
+        shown.kinds = labels;
+        shown.descriptions = descriptions;
+        self.book.set_marks(Some(std::mem::take(&mut shown.marks)));
+        self.entities = Some((shown, done));
+    }
+
+    /// The legend under the page while entities are drawn: each kind in its
+    /// colour with how many there are, then what is not drawn and why.
+    fn entity_legend(&self) -> Option<impl IntoElement> {
+        let (shown, done) = self.entities.as_ref()?;
+        let total = self.book.chapters();
+        let mut row = div()
+            .absolute()
+            .left(px(16.0))
+            .right(px(16.0))
+            .bottom(px(40.0))
+            .flex()
+            .justify_center()
+            .gap(look().sp(14.0))
+            .whitespace_nowrap()
+            .text_size(look().fs(12.0))
+            .text_color(look().muted);
+        if *done == 0 {
+            return Some(row.child(format!(
+                "Entidades: este libro aún no se ha procesado{} · ⇧E cierra",
+                crate::tray_note(" (el progreso", ")")
+            )));
+        }
+        for (k, label) in shown.kinds.iter().enumerate() {
+            row = row.child(
+                div()
+                    .flex()
+                    .gap(look().sp(4.0))
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(look().entity(k as u8))
+                            .child(label.name.to_string()),
+                    )
+                    .child(shown.counts.get(k).copied().unwrap_or(0).to_string()),
+            );
+        }
+        let mut tail = format!("· {} bajo el umbral", shown.hidden);
+        if *done < total {
+            tail += &format!(" · {done} de {total} capítulos procesados");
+        }
+        tail += " · ⇧E cierra";
+        Some(row.child(tail))
+    }
+
+    /// The entities on show, for tests: (drawn per kind, hidden).
+    #[cfg(test)]
+    pub fn entities_shown(&self) -> Option<(Vec<usize>, usize)> {
+        self.entities.as_ref().map(|(s, _)| (s.counts.clone(), s.hidden))
+    }
+
+    /// Whether the end-or-library choice is on show, for tests.
+    #[cfg(test)]
+    pub fn leaving_shown(&self) -> bool {
+        self.leaving
     }
 
     /// The chapters the voice read in this session, in the order it did.
@@ -1023,9 +1369,10 @@ impl Reader {
             return;
         }
         self.marks = None;
+        self.entity_panel = None;
         let Some(store) = &self.store else { return };
         let mut panel = toc::panel(&store.borrow(), &self.book_id, &self.book.epub);
-        panel.selected = toc::current(&panel.items, self.chapter, top.as_deref()).unwrap_or(0);
+        panel.selected = toc::current_in(&self.book.epub, &panel.items, self.chapter, top.as_deref()).unwrap_or(0);
         self.toc_scroll.scroll_to_item(panel.selected);
         self.toc = Some(panel);
         self.keep_place(top);
@@ -1365,12 +1712,37 @@ impl Reader {
         }
     }
 
+    /// The footer's "time left", or `None` while there is no pace to go on.
+    /// The pace is read again when the page turns.
+    fn time_left(&mut self, pages: usize) -> Option<String> {
+        let at = (self.chapter, self.page);
+        if self.pace.is_none_or(|(was, _)| was != at) {
+            let sessions = self.store.as_ref()?.borrow().session_rows().ok()?;
+            self.pace = Some((at, bl_core::stats::book_pace(&sessions, &self.book_id)));
+        }
+        let pace = self.pace?.1?;
+        let epub = &self.book.epub;
+        let chapters = self.chapter_chars.get_or_insert_with(|| crate::stats_view::chapter_chars(epub));
+        let (chapter, book) = bl_core::stats::chars_left(chapters, &self.skipped, self.chapter, self.page, pages);
+        // Rounded up: "0 min" left with a page still to read would be wrong.
+        let minutes = |chars| duration((bl_core::stats::reading_ms(chars, pace) / 60_000.0).ceil() as i64);
+        Some(format!("Quedan {} del capítulo · {} del libro", minutes(chapter), minutes(book)))
+    }
+
+    /// The footer's "time left" as drawn (tests).
+    #[cfg(test)]
+    pub fn time_left_shown(&mut self, window: &Window) -> Option<String> {
+        let pages = self.current(window).pages.len();
+        self.time_left(pages)
+    }
+
     /// The next chapter not set aside.
     fn next_chapter(&self) -> Option<usize> {
         (self.chapter + 1..self.book.chapters()).find(|c| !self.skipped.contains(c))
     }
 
     fn previous_page(&mut self, _: &PreviousPage, window: &mut Window, cx: &mut Context<Self>) {
+        self.found = None;
         if self.arrow(-1, window, cx) {
             return;
         }
@@ -1440,13 +1812,18 @@ impl Reader {
             return false;
         }
         if v.is_paused() {
-            let from = self.pick.or(self.heard).unwrap_or(0);
-            self.pick = Some((from as isize + delta).clamp(0, v.plan.len() as isize - 1) as usize);
+            let from = self.pick.or(self.heard).unwrap_or(0) as isize + delta;
+            // Past the chapter's first or last sentence: the page turns, as
+            // without the voice, instead of the arrow doing nothing.
+            if from < 0 || from >= v.plan.len() as isize {
+                return false;
+            }
+            self.pick = Some(from as usize);
             cx.notify();
+            true
         } else {
-            self.voice_step(delta, window, cx);
+            self.voice_step(delta, window, cx)
         }
-        true
     }
 
     /// `h`: the sentence being heard, or while paused the one ← → chose,
@@ -1461,13 +1838,52 @@ impl Reader {
         self.toggle_highlight(&s.anchor, &s.range, &s.text, cx);
     }
 
+    /// Whether a just-caught sentence is flashing (for tests).
+    #[cfg(test)]
+    pub fn flashing(&self) -> bool {
+        self.flash.is_some()
+    }
+
     fn toggle_highlight(&mut self, anchor: &str, range: &std::ops::Range<usize>, text: &str, cx: &mut Context<Self>) {
         let Some(store) = &self.store else { return };
-        let _ = store
-            .borrow()
-            .toggle_highlight(&self.book_id, self.chapter as i64, anchor, range, text, now_ms());
+        let caught = store.borrow().toggle_highlight(&self.book_id, self.chapter as i64, anchor, range, text, now_ms());
         self.highlights = None;
+        if let Ok(caught) = caught {
+            self.celebrate(caught, anchor, range, cx);
+        }
         cx.notify();
+    }
+
+    /// The catch_sentences plugin: a coin (higher in a run) and a flash on a
+    /// new highlight, a tick when one is taken back. The voice goes on.
+    fn celebrate(&mut self, caught: bool, anchor: &str, range: &std::ops::Range<usize>, cx: &mut Context<Self>) {
+        use crate::plugins::catch_sentences as cs;
+        use crate::sounds::{Cue, Sounds};
+        let Some(store) = &self.store else { return };
+        if !crate::plugins::on(&store.borrow(), cs::MANIFEST.id) {
+            return;
+        }
+        // Tests stay silent.
+        let volume = if cfg!(test) { 0.0 } else { std::env::var("BL_VOLUME").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0) };
+        let sounds = self.catch_sounds.get_or_insert_with(|| Sounds::new(volume));
+        if !caught {
+            sounds.play(Cue::Release);
+            return;
+        }
+        let speed = self.combo.catch(std::time::Instant::now());
+        sounds.play_at(Cue::Catch, speed);
+        let lit = (anchor.to_string(), range.clone());
+        self.flash = Some(lit.clone());
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(cs::FLASH).await;
+            let _ = this.update(cx, |r, cx| {
+                if r.flash.as_ref() == Some(&lit) {
+                    r.flash = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// This chapter's highlights, read again after a change or a new chapter.
@@ -1485,6 +1901,11 @@ impl Reader {
 
     /// A click on the page: the sentence under it, highlighted or taken back.
     fn click_page(&mut self, position: gpui::Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        // A click elsewhere only closes the definition.
+        if self.lookup.take().is_some() {
+            cx.notify();
+            return;
+        }
         let layout = self.current(window);
         let (vw, _) = self.viewport.get();
         let left = ((vw - layout.page.width) / 2.0).max(look().margin_side);
@@ -1506,28 +1927,160 @@ impl Reader {
         }
     }
 
+    /// The pointer over the page: which drawn entity it is on, if any, for
+    /// the tooltip.
+    fn hover_page(&mut self, position: gpui::Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let before = self.hovered.map(|h| h.0);
+        self.hovered = None;
+        if self.entities.is_some() && !self.leaving {
+            let layout = self.current(window);
+            let (vw, vh) = self.viewport.get();
+            let left = ((vw - layout.page.width) / 2.0).max(look().margin_side);
+            let side = if self.side_open() { TOC_W } else { 0.0 };
+            let key = (self.chapter, self.page, vw.to_bits(), vh.to_bits());
+            if self.hover_spots.as_ref().is_none_or(|(k, _)| *k != key) {
+                let mut spots = Vec::new();
+                if let Some((shown, _)) = &self.entities {
+                    for (i, e) in shown.entities.iter().enumerate().filter(|(_, e)| e.hidden.is_none()) {
+                        for &m in &e.mentions {
+                            let m = &shown.mentions[m];
+                            if m.chapter_index != self.chapter as i64 || m.start >= m.end {
+                                continue;
+                            }
+                            let range = m.start as usize..m.end as usize;
+                            spots.extend(
+                                layout.anchor_rects(&m.block_id, &range).into_iter().filter(|r| r.page == self.page).map(|r| (r, i)),
+                            );
+                        }
+                    }
+                }
+                self.hover_spots = Some((key, spots));
+            }
+            let (x, y) = (f32::from(position.x) - side - left, f32::from(position.y) - look().margin_top);
+            if let Some((_, spots)) = &self.hover_spots
+                && let Some(&(_, i)) =
+                    spots.iter().find(|(r, _)| x >= r.x && x <= r.x + r.width && y >= r.y && y <= r.y + r.height)
+            {
+                let at = gpui::point(position.x - px(side), position.y);
+                self.hovered = Some((i, at, self.chapter, self.page));
+            }
+        }
+        if self.hovered.map(|h| h.0) != before || self.hovered.is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Puts the pointer on the first drawn mention of the page and gives the
+    /// entity the tooltip names, for tests.
+    #[cfg(test)]
+    pub fn hover_first_mention(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<String> {
+        self.hover_page(gpui::point(px(0.0), px(0.0)), window, cx);
+        let (_, spots) = self.hover_spots.as_ref()?;
+        let r = spots.first()?.0;
+        let layout = self.current(window);
+        let (vw, _) = self.viewport.get();
+        let left = ((vw - layout.page.width) / 2.0).max(look().margin_side);
+        let side = if self.side_open() { TOC_W } else { 0.0 };
+        let at = gpui::point(px(side + left + r.x + r.width / 2.0), px(look().margin_top + r.y + r.height / 2.0));
+        self.hover_page(at, window, cx);
+        let (i, ..) = self.hovered?;
+        self.entity_tooltip()?;
+        Some(self.entities.as_ref()?.0.entities[i].name.clone())
+    }
+
+    /// Over a drawn entity: its name, kind, mentions and description.
+    fn entity_tooltip(&self) -> Option<impl IntoElement> {
+        let (i, at, chapter, page) = self.hovered?;
+        if (chapter, page) != (self.chapter, self.page) {
+            return None;
+        }
+        let (shown, _) = self.entities.as_ref()?;
+        let e = shown.entities.get(i)?;
+        let kind = shown.kinds.iter().position(|l| l.key == e.label)?;
+        const W: f32 = 320.0;
+        let (vw, _) = self.viewport.get();
+        let side = if self.side_open() { TOC_W } else { 0.0 };
+        let x = f32::from(at.x);
+        let left = if x + 16.0 + W > vw - side { (x - 16.0 - W).max(8.0) } else { x + 16.0 };
+        let description = shown.descriptions.get(&e.key);
+        Some(
+            div()
+                .absolute()
+                .left(px(left))
+                .top(at.y + px(20.0))
+                .w(px(W))
+                .p(look().sp(12.0))
+                .rounded(look().r(8.0))
+                .bg(look().card)
+                .border_1()
+                .border_color(look().rule)
+                .shadow_md()
+                .flex()
+                .flex_col()
+                .gap(look().sp(4.0))
+                .child(
+                    div()
+                        .text_size(look().fs(15.0))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(look().entity(kind as u8))
+                        .child(e.name.clone()),
+                )
+                .child(
+                    div()
+                        .text_size(look().fs(12.0))
+                        .text_color(look().muted)
+                        .child(format!("{} · {} menciones", shown.kinds[kind].name, e.mentions.len())),
+                )
+                .child(match description {
+                    Some(d) => div().text_size(look().fs(13.0)).line_height(look().fs(19.0)).text_color(look().text).child(d.clone()),
+                    None => div()
+                        .text_size(look().fs(12.0))
+                        .text_color(look().faint)
+                        .child("Sin descripción todavía: ⇧L, y d la pide o e la escribes."),
+                }),
+        )
+    }
+
     /// `j` / `k`: the next or previous sentence while the voice reads.
-    fn voice_step(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(v), Some(h)) = (&self.voice, self.heard) else { return };
-        if !v.active || v.plan.is_empty() {
+    /// The voice bar's ⏮ ⏭ and their keys: a sentence back or on, or the
+    /// page when the voice has none to step from.
+    fn step_or_turn(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.voice_step(delta, window, cx) {
             return;
         }
+        if delta > 0 {
+            self.next_page(&NextPage, window, cx);
+        } else {
+            self.previous_page(&PreviousPage, window, cx);
+        }
+    }
+
+    /// False when the voice has no sentence to step from yet: the arrow
+    /// turns the page instead.
+    fn voice_step(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let (Some(v), Some(h)) = (&self.voice, self.heard) else { return false };
+        if !v.active || v.plan.is_empty() {
+            return false;
+        }
         // Past the chapter's last sentence: on to the next chapter, read from
-        // its start, the page following (as when the voice gets there itself).
+        // its start, the page following (as when the voice gets there itself);
+        // past the book's last, its last page.
         if delta > 0 && h + 1 >= v.plan.len() {
             if let Some(next) = self.next_chapter() {
                 self.chapter = next;
                 self.page = 0;
                 self.start_voice_at_page(window, cx);
+            } else {
+                self.reach_end(window, cx);
             }
-            return;
+            return true;
         }
         // Before the chapter's first sentence: back to the previous chapter
         // not skipped that has something to read, from its last sentence.
         if delta < 0 && h == 0 {
             let earlier: Vec<usize> = (0..self.chapter).rev().filter(|c| !self.skipped.contains(c)).collect();
             for previous in earlier {
-                let Some(sentences) = self.voice_sentences(previous) else { return };
+                let Some(sentences) = self.voice_sentences(previous) else { return true };
                 if sentences.is_empty() {
                     continue;
                 }
@@ -1535,12 +2088,13 @@ impl Reader {
                 self.chapter = previous;
                 self.pending_last_page = true;
                 self.play(sentences, from, window, cx);
-                return;
+                return true;
             }
-            return;
+            return true;
         }
         let to = (h as isize + delta).clamp(0, v.plan.len() as isize - 1) as usize;
         self.read_from(to, cx);
+        true
     }
 
     /// `>` / `<`: the voice's speed by a tenth (v1's `ttsRate`, 0.5-3), kept
@@ -1561,6 +2115,23 @@ impl Reader {
         {
             self.read_from(h, cx);
         }
+        cx.notify();
+    }
+
+    /// The voice's loudness, for tests.
+    #[cfg(test)]
+    pub fn voice_volume(&self) -> Option<f32> {
+        self.voice.as_ref().map(|v| v.volume())
+    }
+
+    /// `-` / `=`: the voice a tenth quieter or louder, kept for next time.
+    fn voice_loudness(&mut self, delta: f32, cx: &mut Context<Self>) {
+        let Some(v) = &mut self.voice else { return };
+        let mut volume = ((v.volume() + delta) * 10.0).round() / 10.0;
+        if let Some(store) = &self.store {
+            volume = crate::prefs::set_tts_volume(&store.borrow(), volume);
+        }
+        v.set_volume(volume.clamp(0.0, 1.0));
         cx.notify();
     }
 
@@ -1607,7 +2178,7 @@ impl Reader {
         if v.active {
             bar = bar.child(
                 button("voice-prev", "‹".into(), "Frase anterior (k)")
-                    .on_click(cx.listener(|this, _, window, cx| this.voice_step(-1, window, cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.step_or_turn(-1, window, cx))),
             );
         }
         bar = bar.child(
@@ -1628,7 +2199,7 @@ impl Reader {
             bar = bar
                 .child(
                     button("voice-next", "›".into(), "Frase siguiente (j)")
-                        .on_click(cx.listener(|this, _, window, cx| this.voice_step(1, window, cx))),
+                        .on_click(cx.listener(|this, _, window, cx| this.step_or_turn(1, window, cx))),
                 )
                 .child(
                     button("voice-stop", "■".into(), "Parar la lectura")
@@ -1653,6 +2224,25 @@ impl Reader {
                         .on_click(cx.listener(|this, _, _, cx| this.voice_nudge(0.1, cx))),
                 );
         }
+        bar = bar
+            .child(rule())
+            .child(
+                button("voice-quieter", "🔈".into(), "Más bajo (-)")
+                    .on_click(cx.listener(|this, _, _, cx| this.voice_loudness(-0.1, cx))),
+            )
+            .child(
+                div()
+                    .min_w(px(40.0))
+                    .flex()
+                    .justify_center()
+                    .text_size(look().fs(12.0))
+                    .text_color(look().muted)
+                    .child(format!("{:.0}%", v.volume() * 100.0)),
+            )
+            .child(
+                button("voice-louder", "🔊".into(), "Más alto (=)")
+                    .on_click(cx.listener(|this, _, _, cx| this.voice_loudness(0.1, cx))),
+            );
         bar = bar.child(rule()).child(
             button(
                 "voice-transcript",
@@ -1661,6 +2251,13 @@ impl Reader {
             )
             .when(self.transcript_open, |d| d.bg(look().accent.alpha(0.2)))
             .on_click(cx.listener(|this, _, window, cx| this.toggle_transcript(&ToggleTranscript, window, cx))),
+        );
+        bar = bar.child(
+            button("voice-search", "⌕".into(), if cfg!(target_os = "macos") { "Buscar en el libro (⌘F)" } else { "Buscar en el libro (Ctrl+F)" })
+                .gap(look().sp(4.0))
+                .child(div().text_size(look().fs(11.0)).text_color(look().muted).child(if cfg!(target_os = "macos") { "⌘F" } else { "Ctrl+F" }))
+                .when(self.search.is_some(), |d| d.bg(look().accent.alpha(0.2)))
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_search(&ToggleSearch, window, cx))),
         );
         Some(bar.into_any_element())
     }
@@ -1763,25 +2360,35 @@ impl Reader {
     }
 
     /// A chapter's sentences to the preparer, counted per section (all of
-    /// them, or only `only`); sections set aside are left out.
+    /// them, or only `only`); sections set aside are left out. They queue
+    /// behind whatever is being prepared; asked for again while they wait,
+    /// they are taken back out.
     fn prepare_sections(&mut self, ch: usize, only: Option<usize>, label: String, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(warmer), Some(settings)) = (self.warmer.clone(), self.voice_settings.clone()) else { return };
-        if self.stop_if_running(&warmer, &label, cx) {
+        let sections: Vec<(usize, _)> = self
+            .chapter_sections(ch)
+            .into_iter()
+            .enumerate()
+            .filter(|(idx, sec)| match only {
+                Some(o) => o == *idx,
+                None => !self.section_skipped(ch, &sec.key),
+            })
+            .collect();
+        let groups: Vec<usize> = sections.iter().map(|(idx, _)| group_of(ch, *idx)).collect();
+        if warmer.drop_groups(&groups) {
+            cx.notify();
             return;
         }
-        let job = warmer.start(&label);
         let lang = self.book.epub.meta.language.clone();
+        let mut parts = Vec::new();
         if let Ok(chapter) = self.book.epub.chapter(ch) {
             let sentences = plan(&chapter, &settings, &lang);
-            for (idx, sec) in self.chapter_sections(ch).iter().enumerate() {
-                if only.is_some_and(|o| o != idx) || (only.is_none() && self.section_skipped(ch, &sec.key)) {
-                    continue;
-                }
+            for (idx, sec) in &sections {
                 let part: Vec<_> = sentences.iter().filter(|s| sec.anchors.contains(&s.anchor)).cloned().collect();
-                warmer.add(job, group_of(ch, idx), crate::read_aloud::requests(&part, &settings, &lang));
+                parts.push((group_of(ch, *idx), crate::read_aloud::requests(&part, &settings, &lang)));
             }
         }
-        warmer.seal(job);
+        warmer.enqueue(&label, parts);
         self.watch_warmer(window, cx);
     }
 
@@ -1997,13 +2604,24 @@ impl Reader {
         voice.start(sentences, from);
         self.heard = None;
         self._voice_loop = Some(cx.spawn_in(window, async move |this, cx| {
+            let mut missed = 0u32;
             loop {
                 cx.background_executor().timer(std::time::Duration::from_millis(50)).await;
-                let keep = this
-                    .update_in(cx, |r, window, cx| r.voice_tick(window, cx))
-                    .unwrap_or(false);
-                if !keep {
-                    break;
+                let beat = this.update_in(cx, |r, window, cx| r.voice_tick(window, cx));
+                match (&beat, missed) {
+                    (Err(e), 0) => crate::voice_log::note(&format!("a voice beat failed: {e}")),
+                    (Ok(_), 1..) => crate::voice_log::note(&format!("the voice caught up after {missed} failed beats")),
+                    _ => {}
+                }
+                missed = if beat.is_err() { missed + 1 } else { 0 };
+                match beat {
+                    Ok(true) => {}
+                    // The app or the window was busy this beat (a menu, a
+                    // resize): the next beat catches up. Ending here would
+                    // leave the voice reading its queued clips with nothing
+                    // following it.
+                    Err(_) if this.upgrade().is_some() => {}
+                    _ => break,
                 }
             }
         }));
@@ -2280,6 +2898,7 @@ fn ink(brush: Brush) -> Hsla {
     match brush {
         Brush::Text => look().text.into(),
         Brush::Muted => look().muted.into(),
+        Brush::Entity(k) => look().entity(k).into(),
     }
 }
 
@@ -2408,6 +3027,18 @@ impl Render for Reader {
             .flat_map(|h| layout.anchor_rects(&h.block_id, &h.range))
             .filter(|r| r.page == page)
             .collect();
+        // A sentence just caught, flashing for a moment.
+        let flashing: Vec<bl_layout::PageRect> = self
+            .flash
+            .as_ref()
+            .map(|(a, r)| layout.anchor_rects(a, r).into_iter().filter(|r| r.page == page).collect())
+            .unwrap_or_default();
+        let matched: Vec<bl_layout::PageRect> = self
+            .found
+            .as_ref()
+            .filter(|(chapter, ..)| *chapter == self.chapter)
+            .map(|(_, a, r)| layout.anchor_rects(a, r).into_iter().filter(|r| r.page == page).collect())
+            .unwrap_or_default();
         // A highlight with a note carries a small mark after its last line.
         let noted: Vec<bl_layout::PageRect> = list
             .iter()
@@ -2470,6 +3101,7 @@ impl Render for Reader {
             page + 1,
             layout.pages.len()
         );
+        let time_left = self.time_left(layout.pages.len());
 
         // The transcript: the sentence before, the one being said, two after.
         let transcript = match (&self.voice, self.heard) {
@@ -2518,24 +3150,37 @@ impl Render for Reader {
             .on_action(cx.listener(Self::previous_page))
             .on_action(cx.listener(Self::back))
             .on_action(cx.listener(Self::end_session))
+            .on_action(cx.listener(Self::leave_to_library))
+            .on_action(cx.listener(Self::stay_in_book))
+            .on_action(cx.listener(Self::confirm_leaving))
+            .on_action(cx.listener(Self::toggle_entities))
+            .on_action(cx.listener(Self::toggle_entity_panel))
             .on_action(cx.listener(Self::toggle_voice))
             .on_action(cx.listener(Self::toggle_transcript))
             .on_action(cx.listener(Self::take_rest))
             .on_action(cx.listener(Self::toggle_toc))
             .on_action(cx.listener(Self::prepare_chapter))
             .on_action(cx.listener(Self::prepare_book))
-            .on_action(cx.listener(|this, _: &VoiceNext, window, cx| this.voice_step(1, window, cx)))
-            .on_action(cx.listener(|this, _: &VoicePrevious, window, cx| this.voice_step(-1, window, cx)))
+            .on_action(cx.listener(|this, _: &VoiceNext, window, cx| this.step_or_turn(1, window, cx)))
+            .on_action(cx.listener(|this, _: &VoicePrevious, window, cx| this.step_or_turn(-1, window, cx)))
             .on_action(cx.listener(|this, _: &VoiceFaster, _, cx| this.voice_nudge(0.1, cx)))
             .on_action(cx.listener(|this, _: &VoiceSlower, _, cx| this.voice_nudge(-0.1, cx)))
+            .on_action(cx.listener(|this, _: &VoiceQuieter, _, cx| this.voice_loudness(-0.1, cx)))
+            .on_action(cx.listener(|this, _: &VoiceLouder, _, cx| this.voice_loudness(0.1, cx)))
             .on_action(cx.listener(|this, _: &VoiceStop, _, cx| this.voice_stop(cx)))
             .on_action(cx.listener(Self::highlight_heard))
             .on_action(cx.listener(Self::write_note))
             .on_action(cx.listener(Self::toggle_highlight_list))
+            .on_action(cx.listener(Self::toggle_search))
             .on_mouse_up(
                 gpui::MouseButton::Left,
                 cx.listener(|this, e: &gpui::MouseUpEvent, window, cx| this.click_page(e.position, window, cx)),
             )
+            .on_mouse_up(
+                gpui::MouseButton::Right,
+                cx.listener(|this, e: &gpui::MouseUpEvent, window, cx| this.look_up_at(e.position, window, cx)),
+            )
+            .on_mouse_move(cx.listener(|this, e: &gpui::MouseMoveEvent, window, cx| this.hover_page(e.position, window, cx)))
             .flex_1()
             .h_full()
             .min_w_0()
@@ -2559,7 +3204,9 @@ impl Render for Reader {
                         };
                         wash(window, &kept, look().ideas.alpha(0.28));
                         wash(window, &noted, look().ideas);
+                        wash(window, &flashing, look().ideas.alpha(0.6));
                         wash(window, &focused, look().accent.alpha(0.3));
+                        wash(window, &matched, look().accent.alpha(0.35));
                         for r in &lit {
                             window.paint_quad(fill(
                                 Bounds::new(
@@ -2583,6 +3230,9 @@ impl Render for Reader {
             )
             .children(images)
             .children(transcript)
+            .children(self.entity_legend())
+            .children(self.entity_tooltip())
+            .children(self.leaving.then(|| self.leaving_view(cx)))
             // The way back and the side panels, named with their keys and
             // clickable: otherwise they are invisible.
             .child({
@@ -2605,7 +3255,7 @@ impl Render for Reader {
                     .flex()
                     .gap(look().sp(4.0))
                     .child(
-                        link("back-hint", "← Biblioteca · Esc")
+                        link("back-hint", "← Cerrar libro · Esc")
                             .on_click(cx.listener(|this, _, window, cx| this.back(&Back, window, cx))),
                     )
                     .child(
@@ -2615,6 +3265,13 @@ impl Render for Reader {
                     .child(link("marks-hint", "⇧H · resaltados").on_click(cx.listener(|this, _, window, cx| {
                         this.toggle_highlight_list(&ToggleHighlightList, window, cx)
                     })))
+                    .child(link("entity-panel-hint", "⇧L · lista").on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_entity_panel(&ToggleEntityPanel, window, cx)
+                    })))
+                    .child(
+                        link("entities-hint", "⇧E · entidades")
+                            .on_click(cx.listener(|this, _, window, cx| this.toggle_entities(&ToggleEntities, window, cx))),
+                    )
                     .child(
                         link("end-hint", "Terminar sesión · e")
                             .ml(look().sp(8.0))
@@ -2629,19 +3286,19 @@ impl Render for Reader {
                     .absolute()
                     .bottom(px(22.0))
                     .left(px(16.0))
-                    .right(px(if self.voice.is_some() { 340.0 } else { 16.0 }))
+                    .right(px(if self.voice.is_some() { 400.0 } else { 16.0 }))
                     .flex()
-                    .justify_center()
-                    .overflow_hidden()
+                    .gap(look().sp(16.0))
                     .whitespace_nowrap()
-                    .text_ellipsis()
                     .text_size(look().fs(12.0))
                     .text_color(look().muted)
-                    .child(status),
+                    .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().text_center().child(status))
+                    .children(time_left.map(|t| div().flex_none().child(t))),
             )
             .children(voice_bar.map(|b| div().absolute().bottom(px(12.0)).right(px(16.0)).child(b)))
             .children(self.stretch_bar())
             .children(self.moment_view())
+            .children(self.lookup_view(&layout, left).into_iter().flatten())
             // The voices being generated, as a hairline along the window's foot.
             .children(
                 self.warmer
@@ -2683,12 +3340,15 @@ impl Render for Reader {
                         s.phase == bl_voice::warm::Phase::Running && s.working.contains_key(&group_of(c, k))
                     })
                 });
+                let queued = !generating
+                    && section.is_some_and(|(c, k)| self.warmer.as_ref().is_some_and(|w| w.queued(group_of(c, k))));
                 let dot = section
                     .filter(|sec| dotted.insert(*sec))
                     .and_then(|(c, k)| self.section_audio(c, k, live.as_ref()))
                     .map(|(d, t)| match (d, t) {
                         (_, 0) => ("", look().faint),
                         _ if generating => ("◉", look().accent),
+                        _ if queued => ("◌", look().accent),
                         (d, t) if d >= t => ("●", look().done),
                         (0, _) => ("○", look().faint),
                         _ => ("◐", look().ideas),
@@ -2732,9 +3392,11 @@ impl Render for Reader {
                             })
                             .when(dot.is_some(), |d| {
                                 d.tooltip(crate::tooltip::tip(if generating {
-                                    "Generando las voces de esta sección"
+                                    "Generando las voces de esta sección: clic para quitar lo que falta"
+                                } else if queued {
+                                    "En cola: clic para quitarla"
                                 } else {
-                                    "Preparar el audio de esta sección"
+                                    "Preparar el audio de esta sección (se suma a la cola)"
                                 }))
                             })
                             .child({
@@ -2983,15 +3645,19 @@ impl Render for Reader {
         // The sidebar sits beside the page, which moves over for it.
         let last = self.last_page.clone().map(|s| self.last_page_view(&s, cx));
         let marks = self.marks_view(cx);
+        let entity_panel = self.entity_panel_view(cx);
         let note = self.note_view(cx);
+        let search = self.search_view(cx);
         div()
             .size_full()
             .relative()
             .flex()
             .children(toc_panel)
             .children(marks)
+            .children(entity_panel)
             .child(page_view)
             .children(note)
+            .children(search)
             .children(last)
     }
 }
@@ -3003,6 +3669,11 @@ impl Drop for Reader {
             m.close();
         }
     }
+}
+
+/// Minutes as "25 min" or "16 h 20 min".
+fn duration(m: i64) -> String {
+    if m >= 60 { format!("{} h {:02} min", m / 60, m % 60) } else { format!("{m} min") }
 }
 
 /// A thin bar `done` of `total` full, for the voices being generated.
@@ -3088,4 +3759,6 @@ struct NoteTarget {
 struct MarksList {
     items: Vec<bl_store::highlights::BookHighlight>,
     selected: usize,
+    /// What the last export said.
+    notice: Option<String>,
 }

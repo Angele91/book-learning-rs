@@ -9,6 +9,8 @@
 //! |---|---|---|
 //! | the library opens / Space there | `library.rs` | `quick_start` |
 //! | a stretch is heard to its end | `reader.rs` | `stretch_moment` |
+//! | a sentence is highlighted | `reader.rs` | `catch_sentences` |
+//! | the study screen opens / picks a kind | `study_view.rs` | `tutor`, `by_book` |
 //! | a study turn comes up | `study_view.rs` | `true_false`, `find_the_lie`, `flip_card`, `timed_true_false`, `cloze`, `match_pairs`, `word_tiles` |
 //! | the reader goes back to the library | `app.rs`, `library.rs` | `close_summary` |
 //! | the library opens on a new week | `library.rs` | `weekly_recap` |
@@ -18,6 +20,8 @@
 
 use bl_store::Store;
 
+pub mod catch_sentences;
+pub mod by_book;
 pub mod close_summary;
 pub mod cloze;
 pub mod find_the_lie;
@@ -27,6 +31,7 @@ pub mod quick_start;
 pub mod stretch_moment;
 pub mod timed_true_false;
 pub mod true_false;
+pub mod tutor;
 pub mod weekly_recap;
 pub mod word_tiles;
 
@@ -41,9 +46,10 @@ pub struct Manifest {
 }
 
 /// Every plugin, in the order Settings lists them.
-pub const ALL: [Manifest; 11] = [
+pub const ALL: [Manifest; 14] = [
     quick_start::MANIFEST,
     stretch_moment::MANIFEST,
+    catch_sentences::MANIFEST,
     true_false::MANIFEST,
     find_the_lie::MANIFEST,
     flip_card::MANIFEST,
@@ -53,6 +59,8 @@ pub const ALL: [Manifest; 11] = [
     word_tiles::MANIFEST,
     close_summary::MANIFEST,
     weekly_recap::MANIFEST,
+    tutor::MANIFEST,
+    by_book::MANIFEST,
 ];
 
 /// Every exercise plugin: each one a way a study turn can ask (the clock

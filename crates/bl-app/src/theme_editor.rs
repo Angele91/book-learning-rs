@@ -46,8 +46,9 @@ pub struct EditorClosed;
 /// How long after the last key a change is written.
 const SAVE_AFTER: Duration = Duration::from_millis(300);
 const CHANNELS: [&str; 4] = ["tono", "saturación", "luz", "opacidad"];
-/// Fonts to offer besides the ones bundled and the theme's own: macOS's.
-const SYSTEM_FAMILIES: [&str; 8] = [
+/// Fonts to offer besides the ones bundled and the theme's own: the system's.
+#[cfg(target_os = "macos")]
+const SYSTEM_FAMILIES: &[&str] = &[
     "Georgia",
     "Iowan Old Style",
     "Palatino",
@@ -57,6 +58,13 @@ const SYSTEM_FAMILIES: [&str; 8] = [
     "Avenir Next",
     "Menlo",
 ];
+#[cfg(target_os = "windows")]
+const SYSTEM_FAMILIES: &[&str] =
+    &["Georgia", "Cambria", "Constantia", "Palatino Linotype", "Segoe UI", "Calibri", "Verdana", "Consolas"];
+/// What most distributions install; none is guaranteed.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+const SYSTEM_FAMILIES: &[&str] =
+    &["DejaVu Serif", "DejaVu Sans", "DejaVu Sans Mono", "Liberation Serif", "Liberation Sans"];
 
 /// What undo brings back: the values, never which theme or file.
 #[derive(Clone, PartialEq)]

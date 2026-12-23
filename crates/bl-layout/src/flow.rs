@@ -354,6 +354,19 @@ impl Flow<'_, '_> {
             let fam = style.font_family.join(", ");
             push_style(&mut builder, Some(range.clone()), style, &fam);
         }
+        // Entities last, so they win over the book's own styles.
+        let offsets_now: Vec<(usize, usize)> = if offsets.is_empty() { vec![(0, 0)] } else { offsets.clone() };
+        if let Some(marks) = anchor.as_ref().and_then(|a| self.layouter.marks.get(a)) {
+            for (range, kind) in marks {
+                if let Some(r) = crate::geometry::from_anchor(&offsets_now, &text, range)
+                    && text.is_char_boundary(r.start)
+                    && text.is_char_boundary(r.end)
+                {
+                    builder.push(StyleProperty::FontWeight(FontWeight::BOLD), r.clone());
+                    builder.push(StyleProperty::Brush(Brush::Entity(*kind)), r);
+                }
+            }
+        }
         let mut layout = builder.build(&text);
         layout.set_text_indent(resolve(block.text_indent, width), IndentOptions::default());
         layout.set_alignment(

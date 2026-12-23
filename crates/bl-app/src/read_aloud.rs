@@ -100,6 +100,7 @@ pub enum Heard {
 pub struct ReadAloud {
     queue: Arc<SynthQueue>,
     player: Player,
+    volume: f32,
     settings: VoiceSettings,
     lang: String,
     pub plan: Vec<Spoken>,
@@ -112,13 +113,28 @@ pub struct ReadAloud {
     /// The last clip came from the system voice (shown to the reader).
     pub fallback: bool,
     pub error: Option<String>,
+    /// How far into the front sentence the voice was at the last tick.
+    front_progress: f32,
+    /// The player holds clips the plan does not know of (logged once).
+    off_step: bool,
 }
 
 impl ReadAloud {
+    /// The voice's loudness, 0 to 1.
+    pub fn set_volume(&mut self, v: f32) {
+        self.volume = v;
+        self.player.set_volume(v);
+    }
+
+    pub fn volume(&self) -> f32 {
+        self.volume
+    }
+
     pub fn new(queue: Arc<SynthQueue>, player: Player, settings: VoiceSettings, lang: String) -> Self {
         ReadAloud {
             queue,
             player,
+            volume: 1.0,
             settings,
             lang,
             plan: Vec::new(),
@@ -128,6 +144,8 @@ impl ReadAloud {
             active: false,
             fallback: false,
             error: None,
+            front_progress: 0.0,
+            off_step: false,
         }
     }
 
@@ -172,6 +190,7 @@ impl ReadAloud {
         self.queue.cancel_pending();
         self.in_player.clear();
         self.tickets.clear();
+        self.front_progress = 0.0;
         self.active = false;
     }
 
@@ -203,14 +222,42 @@ impl ReadAloud {
         (total > 0.0).then(|| (self.player.position().as_millis() as f32 / total).clamp(0.0, 1.0))
     }
 
-        pub fn is_paused(&self) -> bool {
+    /// The length of the front sentence's clip.
+    fn front_ms(&self) -> u64 {
+        self.in_player
+            .front()
+            .and_then(|i| self.tickets.get(i)?.try_get()?.ok())
+            .map_or(0, |(clip, _)| clip.duration_ms())
+    }
+
+    pub fn is_paused(&self) -> bool {
         self.player.is_paused()
     }
 
     /// Feeds the player and says which sentence is being heard.
     pub fn tick(&mut self) -> Heard {
         // Clips that finished leave the front.
-        let finished = self.in_player.len().saturating_sub(self.player.queued());
+        let queued = self.player.queued();
+        // Both out-of-step cases are written to voice.log: the highlight
+        // follows `in_player`, so either one shows as a wrong highlight.
+        let off_step = queued > self.in_player.len();
+        if off_step && !self.off_step {
+            crate::voice_log::note(&format!(
+                "out of step: the player holds {queued} clips, the plan knows of {} (front {:?})",
+                self.in_player.len(),
+                self.in_player.front()
+            ));
+        }
+        self.off_step = off_step;
+        let finished = self.in_player.len().saturating_sub(queued);
+        if finished > 1 || (finished == 1 && self.front_progress < 0.5 && self.front_ms() >= 1000) {
+            crate::voice_log::note(&format!(
+                "cut short: {finished} sentence(s) from {:?} ended between two beats, the first last seen at {:.0}% of {} ms",
+                self.in_player.front(),
+                self.front_progress * 100.0,
+                self.front_ms()
+            ));
+        }
         for _ in 0..finished {
             if let Some(done) = self.in_player.pop_front() {
                 self.tickets.remove(&done);
@@ -242,6 +289,7 @@ impl ReadAloud {
                 self.request(window_end - 1, Priority::Later);
             }
         }
+        self.front_progress = self.progress().unwrap_or(0.0);
         match self.in_player.front() {
             Some(&i) => Heard::Sentence(i),
             None if self.next >= self.plan.len() => Heard::End,

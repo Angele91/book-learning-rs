@@ -296,7 +296,9 @@ impl Render for SessionSummary {
                         .line_height(look().fs(24.0))
                         .text_color(look().text)
                         .child(div().text_color(look().muted).child("•"))
-                        .child(div().flex_1().child(p.clone()))
+                        // min_w_0: without it the line keeps its full width
+                        // and is cut at the edge instead of wrapping.
+                        .child(div().flex_1().min_w_0().child(p.clone()))
                 }))
                 .into_any_element(),
         };

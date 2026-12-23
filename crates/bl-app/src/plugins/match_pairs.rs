@@ -18,12 +18,6 @@ pub struct Pairs {
     pub answer: Vec<usize>,
 }
 
-impl Pairs {
-    pub fn all_right(&self, joined: &[Option<usize>]) -> bool {
-        joined.len() == self.answer.len() && joined.iter().zip(&self.answer).all(|(j, a)| *j == Some(*a))
-    }
-}
-
 /// `own` first, then two of `others` whose topics differ from it and from
 /// each other. None when the chapter has no two such ideas.
 pub fn build(own: (&str, &str), others: &[(String, String)], seed: usize) -> Option<Pairs> {
@@ -66,9 +60,6 @@ mod tests {
             assert_eq!(p.claims[p.answer[0]], "Recordar fija.");
             assert_eq!(p.claims[p.answer[2]], "Intercalar temas.");
             assert_ne!(p.answer, vec![0, 1, 2], "never in the same order");
-            let joined: Vec<_> = p.answer.iter().map(|&a| Some(a)).collect();
-            assert!(p.all_right(&joined));
-            assert!(!p.all_right(&[Some(p.answer[1]), Some(p.answer[0]), Some(p.answer[2])]));
         }
         assert!(build(("Prueba", "x"), &others[..2], 0).is_none(), "two topics are the same one");
     }

@@ -22,6 +22,9 @@ pub const BUNDLED_FONTS: [&[u8]; 4] = [
     include_bytes!("../assets/fonts/AtkinsonHyperlegible-700i.ttf"),
 ];
 
+/// One chapter's entity spans, by anchor: (bytes of the anchor's text, kind).
+pub type ChapterMarks = HashMap<String, Vec<(std::ops::Range<usize>, u8)>>;
+
 pub struct OpenBook {
     pub epub: Epub,
     pub reader: ReaderVars,
@@ -31,6 +34,8 @@ pub struct OpenBook {
     images: HashMap<String, Option<Arc<Image>>>,
     /// The theme fonts the layouter has been given.
     theme_fonts: std::collections::HashSet<std::path::PathBuf>,
+    /// Entities drawn bold in their colour, by chapter; `None`: none drawn.
+    marks: Option<HashMap<usize, ChapterMarks>>,
 }
 
 impl OpenBook {
@@ -51,6 +56,7 @@ impl OpenBook {
             layouts: HashMap::new(),
             images: HashMap::new(),
             theme_fonts: Default::default(),
+            marks: None,
         };
         book.load_theme_fonts();
         Ok(book)
@@ -75,6 +81,15 @@ impl OpenBook {
         self.load_theme_fonts();
         if reader != self.reader {
             self.reader = reader;
+            self.layouts.clear();
+        }
+    }
+
+    /// Entities to draw (or `None`, none): every chapter is laid out again,
+    /// since bold type takes more room.
+    pub fn set_marks(&mut self, marks: Option<HashMap<usize, ChapterMarks>>) {
+        if marks != self.marks {
+            self.marks = marks;
             self.layouts.clear();
         }
     }
@@ -109,6 +124,7 @@ impl OpenBook {
             cascade.add(&sheet, Origin::Book);
         }
         let styled = cascade.style(&ch.body);
+        self.layouter.marks = self.marks.as_ref().and_then(|m| m.get(&chapter)).cloned().unwrap_or_default();
         let epub = &self.epub;
         let href = ch.href.clone();
         let sizes = move |src: &str| -> Option<(f32, f32)> {

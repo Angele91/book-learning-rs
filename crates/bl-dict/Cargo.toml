@@ -1,0 +1,15 @@
+[package]
+name = "bl-dict"
+description = "The operating system's dictionary. Apart because calling it needs unsafe code."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Not the workspace's lints: those forbid unsafe code, which the FFI call needs.
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Already built for gpui.
+core-foundation = "0.10"

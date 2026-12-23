@@ -2,7 +2,10 @@
 //!
 //! Setting it runs `security` attached to the terminal, so the key is typed
 //! into the system's own prompt and never passes through this program.
+//! On Windows and Linux it is kept in the system's secret store and read from
+//! the terminal without echo.
 
+#[cfg(target_os = "macos")]
 use std::process::{Command, Stdio};
 
 const SERVICE: &str = "book-learning-rs";
@@ -33,6 +36,7 @@ fn copy_if_only_old(
     find(OLD_SERVICE).is_some_and(|key| store(SERVICE, &key))
 }
 
+#[cfg(target_os = "macos")]
 fn find(service: &str) -> Option<String> {
     let out = Command::new("security")
         .args(["find-generic-password", "-s", service, "-a", ACCOUNT, "-w"])
@@ -47,6 +51,7 @@ fn find(service: &str) -> Option<String> {
 }
 
 /// Stores `key` under `service`, silently (nothing is printed).
+#[cfg(target_os = "macos")]
 fn store(service: &str, key: &str) -> bool {
     Command::new("security")
         .args([
@@ -66,7 +71,27 @@ fn store(service: &str, key: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+/// Stores the key pasted in Settings; true when the Keychain took it.
+pub fn set_fish_key(key: &str) -> bool {
+    let key = key.trim();
+    !key.is_empty() && store(SERVICE, key)
+}
+
+/// Takes the key out of the Keychain, under both names.
+#[cfg(target_os = "macos")]
+pub fn delete_fish_key() {
+    for service in [SERVICE, OLD_SERVICE] {
+        let _ = Command::new("security")
+            .args(["delete-generic-password", "-s", service, "-a", ACCOUNT])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
 /// Prompts for the key in the terminal (via `security`) and stores it.
+#[cfg(target_os = "macos")]
 pub fn set_fish_key_interactively() -> std::io::Result<bool> {
     let status = Command::new("security")
         .args([
@@ -83,6 +108,35 @@ pub fn set_fish_key_interactively() -> std::io::Result<bool> {
         .stderr(Stdio::inherit())
         .status()?;
     Ok(status.success())
+}
+
+/// Windows Credential Manager, or the Linux Secret Service.
+#[cfg(not(target_os = "macos"))]
+fn find(service: &str) -> Option<String> {
+    let key = keyring::v1::Entry::new(service, ACCOUNT).ok()?.get_password().ok()?;
+    let key = key.trim().to_string();
+    (!key.is_empty()).then_some(key)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn store(service: &str, key: &str) -> bool {
+    keyring::v1::Entry::new(service, ACCOUNT).is_ok_and(|e| e.set_password(key).is_ok())
+}
+
+/// Takes the key out of the system's secret store, under both names.
+#[cfg(not(target_os = "macos"))]
+pub fn delete_fish_key() {
+    for service in [SERVICE, OLD_SERVICE] {
+        if let Ok(e) = keyring::v1::Entry::new(service, ACCOUNT) {
+            let _ = e.delete_credential();
+        }
+    }
+}
+
+/// Prompts for the key in the terminal, without echo, and stores it.
+#[cfg(not(target_os = "macos"))]
+pub fn set_fish_key_interactively() -> std::io::Result<bool> {
+    Ok(set_fish_key(&rpassword::prompt_password("Fish Audio key: ")?))
 }
 
 #[cfg(test)]

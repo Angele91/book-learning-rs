@@ -5,6 +5,7 @@
 pub mod cache;
 pub mod fish;
 pub mod keychain;
+pub mod kokoro;
 pub mod player;
 pub mod queue;
 pub mod system;
@@ -29,4 +30,6 @@ pub enum VoiceError {
     Audio(String),
     #[error("cache: {0}")]
     Cache(String),
+    #[error("local voice: {0}")]
+    Kokoro(String),
 }

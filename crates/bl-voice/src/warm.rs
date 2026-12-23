@@ -2,13 +2,19 @@
 //! on disk before the voice needs it (v1's `audioLedger` job, one at a time).
 //!
 //! - Only the disk is touched: a sentence already in a cache counts as done,
-//!   a missing one is made by Fish and stored. Nothing is decoded, and the
+//!   a missing one is made by Fish and stored; without a Fish key, by
+//!   Kokoro (stored under its own key, `kokoro::cache_key`). Nothing is decoded, and the
 //!   system voice is never used (its audio is not kept, so it prepares
 //!   nothing).
 //! - The voice goes first: while the synthesis queue has work for the
 //!   playing voice, the preparers wait.
 //! - One job at a time; starting another replaces it. Sentences can arrive
 //!   in parts (`add`) while the book is still being read for them.
+//! - `enqueue` adds to the running job instead (sections asked for one after
+//!   another are made in that order), and `drop_groups` takes queued ones
+//!   back out.
+//! - Requests to Fish go through its gate (`fish::Priority::Ahead`): the
+//!   account's limit of open requests, one place left for the voice.
 //! - Without a Fish key, what is on disk still counts; the first missing
 //!   sentences fail the job.
 //! - Three failures in a row end the job with the last error: a Fish that is
@@ -18,7 +24,10 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use crate::{AudioCache, Request, SynthQueue, VoiceError, fish::FishClient};
+use crate::{
+    AudioCache, Request, SynthQueue, VoiceError,
+    fish::{FishClient, Priority},
+};
 
 /// Failures in a row that end a job.
 const GIVE_UP_AFTER: usize = 3;
@@ -65,6 +74,26 @@ struct State {
     in_flight: usize,
     failures_in_row: usize,
     shutdown: bool,
+    /// What was asked for, in order, with its groups: names the job while
+    /// any of it is left.
+    asked: Vec<(String, Vec<usize>)>,
+}
+
+/// The job named after the first thing asked for that is not done yet, and
+/// how many more are behind it.
+fn relabel(st: &mut State) {
+    let left: Vec<&String> = st
+        .asked
+        .iter()
+        .filter(|(_, gs)| gs.iter().any(|g| st.status.groups.get(g).is_some_and(|(d, t)| d < t)))
+        .map(|(l, _)| l)
+        .collect();
+    if let Some(first) = left.first() {
+        st.status.label = match left.len() {
+            1 => (*first).clone(),
+            n => format!("{first} y {} más en cola", n - 1),
+        };
+    }
 }
 
 struct Shared {
@@ -82,6 +111,11 @@ pub struct Warmer {
 impl Warmer {
     /// `voice` is the playing voice's queue: preparing waits while it is busy.
     pub fn new(cache: AudioCache, fish: Option<FishClient>, voice: Option<Arc<SynthQueue>>, workers: usize) -> Self {
+        Self::with_workers(cache, fish, voice, workers.max(1))
+    }
+
+    /// As `new`; with no workers nothing is ever taken from the queue (tests).
+    fn with_workers(cache: AudioCache, fish: Option<FishClient>, voice: Option<Arc<SynthQueue>>, workers: usize) -> Self {
         let shared = Arc::new(Shared {
             state: Mutex::new(State::default()),
             work: Condvar::new(),
@@ -89,7 +123,7 @@ impl Warmer {
             fish,
             voice,
         });
-        for n in 0..workers.max(1) {
+        for n in 0..workers {
             let s = shared.clone();
             std::thread::Builder::new()
                 .name(format!("bl-warm-{n}"))
@@ -107,6 +141,7 @@ impl Warmer {
         st.seen.clear();
         st.sealed = false;
         st.failures_in_row = 0;
+        st.asked.clear();
         st.status = WarmStatus {
             job,
             label: label.to_string(),
@@ -114,6 +149,79 @@ impl Warmer {
             ..Default::default()
         };
         job
+    }
+
+    /// Sentences already known, per group, behind whatever is running (or
+    /// as a new job when nothing is). Returns the job they are in.
+    pub fn enqueue(&self, label: &str, parts: Vec<(usize, Vec<Request>)>) -> u64 {
+        let mut st = self.shared.state.lock().unwrap();
+        if st.status.phase != Phase::Running {
+            let job = st.status.job + 1;
+            st.pending.clear();
+            st.seen.clear();
+            st.failures_in_row = 0;
+            st.asked.clear();
+            st.status = WarmStatus { job, phase: Phase::Running, ..Default::default() };
+            // Everything is here: it is done once these are.
+            st.sealed = true;
+        }
+        let groups = parts.iter().map(|(g, _)| *g).collect();
+        st.asked.push((label.to_string(), groups));
+        for (group, requests) in parts {
+            st.status.groups.entry(group).or_default();
+            for r in requests {
+                if st.seen.insert(r.key.clone()) {
+                    st.status.total += 1;
+                    st.status.groups.entry(group).or_default().1 += 1;
+                    st.pending.push_back((r, group));
+                }
+            }
+        }
+        relabel(&mut st);
+        if st.status.label.is_empty() {
+            st.status.label = label.to_string();
+        }
+        settle(&mut st);
+        let job = st.status.job;
+        drop(st);
+        self.shared.work.notify_all();
+        job
+    }
+
+    /// Takes `groups`' sentences not started yet out of the running job;
+    /// false when none of them was waiting.
+    pub fn drop_groups(&self, groups: &[usize]) -> bool {
+        let mut st = self.shared.state.lock().unwrap();
+        if st.status.phase != Phase::Running {
+            return false;
+        }
+        let before = st.pending.len();
+        st.pending.retain(|(_, g)| !groups.contains(g));
+        if st.pending.len() == before {
+            return false;
+        }
+        for g in groups {
+            let working = st.status.working.get(g).copied().unwrap_or(0);
+            if let Some((done, total)) = st.status.groups.get_mut(g) {
+                // What is being made now still counts; the rest goes.
+                let dropped = *total - *done - working;
+                *total -= dropped;
+                st.status.total -= dropped;
+            }
+            if st.status.groups.get(g).is_some_and(|(d, t)| *d == 0 && *t == 0) {
+                st.status.groups.remove(g);
+            }
+        }
+        st.asked.retain(|(_, gs)| !gs.iter().all(|g| groups.contains(g)));
+        relabel(&mut st);
+        settle(&mut st);
+        true
+    }
+
+    /// Whether `group` has sentences waiting their turn in the running job.
+    pub fn queued(&self, group: usize) -> bool {
+        let st = self.shared.state.lock().unwrap();
+        st.status.phase == Phase::Running && st.pending.iter().any(|(_, g)| *g == group)
     }
 
     /// More sentences for job `job`, counted under `group` (ignored once the
@@ -152,9 +260,10 @@ impl Warmer {
         }
     }
 
-    /// Whether `key` is in a cache (for showing what is ready).
+    /// Whether `key` is in a cache, Fish's or Kokoro's (for showing what is
+    /// ready).
     pub fn on_disk(&self, key: &str) -> bool {
-        self.shared.cache.contains(key)
+        self.shared.cache.contains(key) || self.shared.cache.contains(&crate::kokoro::cache_key(key))
     }
 
     pub fn status(&self) -> WarmStatus {
@@ -194,8 +303,18 @@ fn worker(s: &Shared) {
                 st = s.work.wait(st).unwrap();
             }
         };
-        let outcome = if s.cache.contains(&req.key) {
+        let local = crate::kokoro::cache_key(&req.key);
+        let fish = s.fish.as_ref().filter(|f| f.available());
+        let outcome = if s.cache.contains(&req.key) || (fish.is_none() && s.cache.contains(&local)) {
             Ok(false)
+        } else if fish.is_none()
+            && let Some(k) = crate::kokoro::engine()
+        {
+            // The playing voice first: Kokoro is one model on the CPU.
+            while s.voice.as_ref().is_some_and(|q| q.busy()) {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            k.speak(&req.text, &req.lang).and_then(|wav| s.cache.put(&local, &wav)).map(|_| true)
         } else {
             // The playing voice first.
             while s.voice.as_ref().is_some_and(|q| q.busy()) {
@@ -203,7 +322,7 @@ fn worker(s: &Shared) {
             }
             match &s.fish {
                 Some(f) => f
-                    .speak(&req.text, &req.voice, &req.model)
+                    .speak_as(Priority::Ahead, &req.text, &req.voice, &req.model)
                     .and_then(|wav| s.cache.put(&req.key, &wav))
                     .map(|_| true),
                 None => Err(VoiceError::NoKey),
@@ -228,6 +347,7 @@ fn worker(s: &Shared) {
                     if made {
                         st.status.made += 1;
                     }
+                    relabel(&mut st);
                 }
                 Err(e) => {
                     st.failures_in_row += 1;
@@ -305,6 +425,42 @@ mod tests {
         let s = wait_for(&w, Phase::Failed);
         assert_eq!(s.done, 1, "the sentence on disk is counted");
         assert!(s.error.is_some());
+    }
+
+    #[test]
+    fn asking_again_queues_behind_and_a_queued_part_can_be_taken_back() {
+        // No workers: what is queued stays queued.
+        let w = Warmer::with_workers(AudioCache::new(temp("queue"), vec![]), None, None, 0);
+        let first = w.enqueue("«Uno»", vec![(1, vec![req("a"), req("b")])]);
+        let second = w.enqueue("«Dos»", vec![(2, vec![req("c"), req("a")])]);
+        assert_eq!(first, second, "the second goes in the same job");
+        let s = w.status();
+        assert_eq!((s.total, s.groups[&1], s.groups[&2]), (3, (0, 2), (0, 1)), "a sentence already queued counts once");
+        assert_eq!(s.label, "«Uno» y 1 más en cola");
+        assert!(w.queued(2));
+
+        assert!(w.drop_groups(&[2]), "asked again while waiting: taken back");
+        let s = w.status();
+        assert_eq!((s.total, s.groups.contains_key(&2), s.label.as_str()), (2, false, "«Uno»"));
+        assert!(!w.queued(2));
+        assert!(!w.drop_groups(&[9]), "nothing waiting under that group");
+        assert_eq!(w.status().phase, Phase::Running, "«Uno» is still to do");
+
+        // Done (here: taken back), a new ask starts a new job.
+        assert!(w.drop_groups(&[1]));
+        assert_eq!(w.status().phase, Phase::Done);
+        assert!(w.enqueue("«Tres»", vec![(3, vec![req("d")])]) > first);
+    }
+
+    #[test]
+    fn the_label_names_what_is_left_and_how_much_is_behind() {
+        let mut st = State::default();
+        st.status.groups.insert(1, (2, 2));
+        st.status.groups.insert(2, (0, 3));
+        st.status.groups.insert(3, (0, 1));
+        st.asked = vec![("«Uno»".into(), vec![1]), ("«Dos»".into(), vec![2]), ("«Tres»".into(), vec![3])];
+        relabel(&mut st);
+        assert_eq!(st.status.label, "«Dos» y 1 más en cola", "the finished one is not named");
     }
 
     #[test]

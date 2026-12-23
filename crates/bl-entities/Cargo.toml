@@ -10,6 +10,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+bl-ai = { path = "../bl-ai" }
 bl-epub = { path = "../bl-epub" }
 bl-store = { path = "../bl-store" }
 gline-rs = "1.1.0"

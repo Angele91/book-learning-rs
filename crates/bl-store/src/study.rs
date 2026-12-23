@@ -1,4 +1,4 @@
-//! Concepts, their two exercises, answers, rejections and rules.
+//! Concepts, their two exercises, answers, rejections, notes and rules.
 
 use bl_core::reward::Reward;
 use bl_core::srs::{Grade, START_EASE, Schedule, State, Tier};
@@ -97,6 +97,16 @@ fn concept_row(r: &Row) -> rusqlite::Result<Concept> {
 /// Lower case, letters and digits only: two rules that say the same thing.
 pub fn norm(s: &str) -> String {
     bl_core::checks::words(s).join(" ")
+}
+
+/// A rule as Settings shows it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RuleShown {
+    pub id: String,
+    pub text: String,
+    /// The book it is for; None for every book.
+    pub book: Option<String>,
+    pub hits: usize,
 }
 
 impl Store {
@@ -390,6 +400,45 @@ impl Store {
         Ok(())
     }
 
+    /// A note left during the exercises: kept, and made a rule for the
+    /// book's next exercises (for every book when there is none).
+    pub fn add_study_note(
+        &self,
+        book_id: Option<&str>,
+        concept_id: Option<&str>,
+        exercise_kind: Option<&str>,
+        text: &str,
+        now: i64,
+    ) -> Result<String> {
+        let rule = self.add_rule(book_id, text, now)?;
+        let id = new_id();
+        self.conn().execute(
+            "INSERT INTO study_notes (id, book_id, concept_id, exercise_kind, text, rule_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![id, book_id, concept_id, exercise_kind, text, rule, now],
+        )?;
+        Ok(id)
+    }
+
+    /// Every rule in force, for Settings: (id, text, book title or None for
+    /// every book, times given).
+    pub fn rules_in_force(&self) -> Result<Vec<RuleShown>> {
+        let mut stmt = self.conn().prepare(
+            "SELECT r.id, r.text, b.title, r.hits FROM rules r LEFT JOIN books b ON b.id = r.book_id
+             WHERE r.active = 1 ORDER BY r.updated_at DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(RuleShown { id: r.get(0)?, text: r.get(1)?, book: r.get(2)?, hits: r.get::<_, i64>(3)? as usize })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// A rule taken away: the next exercises no longer follow it.
+    pub fn retire_rule(&self, id: &str, now: i64) -> Result<()> {
+        self.conn().execute("UPDATE rules SET active = 0, updated_at = ?2 WHERE id = ?1", params![id, now])?;
+        Ok(())
+    }
+
     /// The rules every generation for this book is shown: global and its own.
     pub fn active_rules(&self, book_id: &str) -> Result<Vec<String>> {
         let mut stmt = self.conn().prepare(
@@ -431,6 +480,16 @@ impl Store {
     }
 
     /// Answers given since `since`, and how many were right.
+    /// Per kind of exercise since `since`: (kind, answers, right ones).
+    pub fn kind_records(&self, since: i64) -> Result<Vec<(String, usize, usize)>> {
+        let mut st = self.conn().prepare(
+            "SELECT kind, count(*), coalesce(sum(grade IN ('good', 'easy', 'hard')), 0) FROM attempts
+             WHERE answered_at >= ?1 GROUP BY kind ORDER BY kind",
+        )?;
+        let rows = st.query_map([since], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize, r.get::<_, i64>(2)? as usize)))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
     pub fn answered_since(&self, since: i64) -> Result<(i64, i64)> {
         Ok(self.conn().query_row(
             "SELECT count(*), coalesce(sum(grade IN ('good', 'easy')), 0) FROM attempts WHERE answered_at >= ?1",
@@ -566,6 +625,22 @@ mod tests {
         assert_eq!(due[0].id, ids[4], "reviews first");
         assert_eq!(s.due_count(100, 2).unwrap(), (3, 2));
         assert_eq!(s.due_concepts(100, 10, 0).unwrap().len(), 1, "no room for new ones");
+    }
+
+    #[test]
+    fn a_note_is_kept_becomes_a_rule_and_can_be_taken_away() {
+        let s = store();
+        s.add_study_note(Some("b"), Some("c1"), Some("tf"), "La frase falsa era obvia", 5).unwrap();
+        s.add_study_note(None, None, None, "Más ejemplos concretos", 6).unwrap();
+        let notes: i64 = s.conn().query_row("SELECT count(*) FROM study_notes", [], |r| r.get(0)).unwrap();
+        assert_eq!(notes, 2);
+        assert_eq!(s.active_rules("b").unwrap().len(), 2, "the book's rule and the one for every book");
+        let shown = s.rules_in_force().unwrap();
+        assert_eq!(shown[0].text, "Más ejemplos concretos");
+        assert_eq!(shown[0].book, None);
+        assert_eq!(shown[1].book.as_deref(), Some("T"));
+        s.retire_rule(&shown[1].id, 7).unwrap();
+        assert_eq!(s.active_rules("b").unwrap(), vec!["Más ejemplos concretos".to_string()]);
     }
 
     #[test]

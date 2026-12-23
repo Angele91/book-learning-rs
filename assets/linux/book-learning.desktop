@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Book Learning
+Comment=Paginated EPUB reader
+Exec=bl-app
+Icon=book-learning
+Categories=Education;
+Terminal=false

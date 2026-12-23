@@ -300,9 +300,42 @@ pub fn eta_ms(b: &BookStats, median_daily_ms: f64) -> Option<i64> {
         return None;
     }
     let pace = b.median_cpm.filter(|p| *p > 0.0)?;
-    let remaining = (chars_to_read(b) - b.chars_covered.max(0)).max(0) as f64;
-    let reading_ms = remaining / pace * MINUTE_MS;
+    let reading_ms = reading_ms((chars_to_read(b) - b.chars_covered.max(0)).max(0), pace);
     Some((reading_ms / median_daily_ms * DAY_MS as f64).round() as i64)
+}
+
+/// Time to read `chars` at `cpm` characters a minute.
+pub fn reading_ms(chars: i64, cpm: f64) -> f64 {
+    chars as f64 / cpm * MINUTE_MS
+}
+
+/// The reader's pace for one book (median characters a minute): in that book
+/// once it has enough sessions (the finish estimate's rule), until then
+/// across every book. `None` with too little to go on anywhere.
+pub fn book_pace(sessions: &[SessionRow], book_id: &str) -> Option<f64> {
+    let own: Vec<SessionRow> = sessions.iter().filter(|s| s.book_id == book_id).cloned().collect();
+    let from = if (own.len() as i64) >= MIN_ETA_SESSIONS { &own[..] } else { sessions };
+    if (from.len() as i64) < MIN_ETA_SESSIONS {
+        return None;
+    }
+    Some(median(&speed_samples(from))).filter(|p| *p > 0.0)
+}
+
+/// Characters left from `page` (of `pages`, counted as unread) in `chapter`
+/// and in the book: `(chapter, book)`. `chapters` holds each chapter's
+/// length; the pages of a chapter are taken as equally long. Skipped chapters
+/// further on don't count.
+pub fn chars_left(chapters: &[i64], skipped: &HashSet<usize>, chapter: usize, page: usize, pages: usize) -> (i64, i64) {
+    let unread = pages.saturating_sub(page) as f64 / pages.max(1) as f64;
+    let here = (chapters.get(chapter).copied().unwrap_or(0) as f64 * unread).round() as i64;
+    let later: i64 = chapters
+        .iter()
+        .enumerate()
+        .skip(chapter + 1)
+        .filter(|(i, _)| !skipped.contains(i))
+        .map(|(_, c)| *c)
+        .sum();
+    (here, here + later)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -460,6 +493,33 @@ mod tests {
         assert_eq!(eta_ms(&b, 30.0 * MIN as f64), Some(2 * DAY_MS));
         assert_eq!(eta_ms(&BookStats { sessions: 2, ..b.clone() }, 30.0 * MIN as f64), None);
         assert_eq!(coverage_of(&b), 0.5);
+    }
+
+    #[test]
+    fn time_left_in_the_chapter_and_the_book_follows_the_page() {
+        let s = |book: &str, chars: i64| SessionRow {
+            book_id: book.into(),
+            started_at: 0,
+            active_ms: MIN,
+            listened_ms: MIN,
+            chars_seen: chars,
+            chars_new: chars,
+            tz_offset_min: 0,
+        };
+        let mut sessions = vec![s("b", 900), s("other", 5_000)];
+        assert_eq!(book_pace(&sessions, "b"), None, "two sessions are too little");
+        sessions.push(s("other", 3_000));
+        assert_eq!(book_pace(&sessions, "b"), Some(3_000.0), "a new book goes by the pace in every book");
+        sessions.extend([s("b", 1_000), s("b", 1_100)]);
+        assert_eq!(book_pace(&sessions, "b"), Some(1_000.0), "and by its own once it has enough");
+        // Chapter 2 of 4 is skipped: not part of what is left.
+        let chapters = [5_000, 8_000, 3_000, 4_000];
+        let skipped: HashSet<usize> = [2].into();
+        assert_eq!(chars_left(&chapters, &skipped, 1, 0, 4), (8_000, 12_000));
+        let (chapter, book) = chars_left(&chapters, &skipped, 1, 3, 4);
+        assert_eq!((chapter, book), (2_000, 6_000));
+        assert_eq!(reading_ms(chapter, 1_000.0), 2.0 * MIN as f64);
+        assert_eq!(reading_ms(book, 1_000.0), 6.0 * MIN as f64);
     }
 
     #[test]

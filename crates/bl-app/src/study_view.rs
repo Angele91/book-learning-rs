@@ -45,7 +45,7 @@ actions!(
     study,
     [
         AnswerTrue, AnswerFalse, Submit, DontKnow, Next, Reject, CloseStudy, Grade1, Grade2, Grade3, Grade4, Pick5, Pick6,
-        BetUp, BetDown, Flip, TakeBack, ShowPassage
+        BetUp, BetDown, Flip, TakeBack, ShowPassage, AddNote, AddSessionNote, SaveNote, CancelNote
     ]
 );
 
@@ -161,6 +161,10 @@ struct Turn {
     /// joined to each topic.
     sel: Option<usize>,
     joined: Vec<Option<usize>>,
+    /// «Empareja» says at once whether a pair is right: a right one stays,
+    /// a wrong one shows red until the next pick and makes the turn a miss.
+    wrong: Option<(usize, usize)>,
+    missed: bool,
     /// «Construye la frase»: the pieces placed, in order.
     placed: Vec<usize>,
     /// «Con cuenta atrás»: when the statement goes, and whether it went.
@@ -193,6 +197,8 @@ impl Turn {
             picked: None,
             sel: None,
             joined,
+            wrong: None,
+            missed: false,
             placed: Vec::new(),
             deadline,
             timed_out: false,
@@ -225,6 +231,14 @@ pub struct StudyView {
     climbed: bool,
     marking: Option<Receiver<Result<(Marking, Grade), String>>>,
     note: Option<String>,
+    /// The tutor plugin: how much each kind of exercise is wanted (empty
+    /// when it is off), and what it changed, shown until the first answer.
+    tutor: std::collections::BTreeMap<String, f32>,
+    tutor_card: Vec<String>,
+    /// `n` / `N`: a note being written, on this exercise (false) or on all
+    /// of them (true), and how many were left this opening.
+    noting: Option<(bool, Entity<AnswerBox>)>,
+    notes_left: usize,
     _poll: Option<gpui::Task<()>>,
     /// Per (book, chapter), the first-interval scale reading against recall
     /// supports (`bl_core::recall::reading_lever`); absent means 1.
@@ -334,6 +348,11 @@ impl StudyView {
         };
         let answer = cx.new(|cx| AnswerBox::new("Escribe la idea con tus palabras…", cx));
         let seen_jobs = jobs.snapshot().finished;
+        let (tutor, tutor_card) = if plugins::on(&store.borrow(), plugins::tutor::MANIFEST.id) {
+            plugins::tutor::open(&store.borrow(), now_ms())
+        } else {
+            Default::default()
+        };
         let mut view = StudyView {
             focus,
             store,
@@ -353,6 +372,10 @@ impl StudyView {
             climbed: false,
             marking: None,
             note: None,
+            tutor,
+            tutor_card,
+            noting: None,
+            notes_left: 0,
             _poll: None,
             lever,
             chapters: std::collections::HashMap::new(),
@@ -405,6 +428,29 @@ impl StudyView {
         let due = self.store.borrow().due_concepts(now_ms(), BATCH, allowed).unwrap_or_default();
         let current = self.turn.as_ref().map(|t| t.concept.id.clone());
         self.queue = due.into_iter().filter(|c| Some(&c.id) != current.as_ref()).collect();
+        // The by_book plugin: one book's ideas together, the current book first.
+        if plugins::on(&self.store.borrow(), plugins::by_book::MANIFEST.id) {
+            let queue = std::mem::take(&mut self.queue);
+            let first = self.turn.as_ref().map(|t| t.concept.book_id.clone());
+            let mut grouped = plugins::by_book::group(queue, |c| c.book_id.as_str());
+            if let Some(b) = first {
+                grouped.sort_by_key(|c| c.book_id != b);
+            }
+            self.queue = grouped;
+        }
+    }
+
+    /// With the by_book plugin on: the book being studied and how many of
+    /// its ideas are left after this one.
+    fn book_now(&self) -> Option<(String, usize)> {
+        let store = self.store.borrow();
+        if self.scope.is_some() || !plugins::on(&store, plugins::by_book::MANIFEST.id) {
+            return None;
+        }
+        let t = self.turn.as_ref()?;
+        let title = store.book(&t.concept.book_id).ok().flatten().map(|b| b.title).unwrap_or_default();
+        let left = self.queue.iter().filter(|c| c.book_id == t.concept.book_id).count();
+        Some((title, left))
     }
 
     /// Development, for looking at exercises (`BL_STUDY_KIND=` a kind as
@@ -547,7 +593,14 @@ impl StudyView {
         if all.is_empty() {
             return None;
         }
-        let at = (plugins::seed(&c.id) / 7).wrapping_add(c.schedule.reps as usize) % all.len();
+        let turn = (plugins::seed(&c.id) / 7).wrapping_add(c.schedule.reps as usize);
+        // The tutor draws by how each kind goes; off, the kinds take turns.
+        let at = if self.tutor.is_empty() {
+            turn % all.len()
+        } else {
+            let kinds: Vec<&str> = all.iter().map(Ask::kind).collect();
+            plugins::tutor::choose(&kinds, &self.tutor, turn.wrapping_mul(2_654_435_761))
+        };
         Some(all.swap_remove(at))
     }
 
@@ -625,18 +678,36 @@ impl StudyView {
             }
             Ask::Match { pairs, .. } => match t.sel.take() {
                 None => {
+                    // A topic already joined (rightly) is done.
+                    if t.joined.get(i).copied().flatten().is_some() {
+                        return;
+                    }
                     t.sel = Some(i);
+                    t.wrong = None;
                     None
                 }
                 Some(topic) => {
-                    // An idea joins one topic: taken from any other first.
-                    for j in t.joined.iter_mut() {
-                        if *j == Some(i) {
-                            *j = None;
-                        }
+                    // An idea already joined is taken: keep waiting.
+                    if t.joined.contains(&Some(i)) {
+                        t.sel = Some(topic);
+                        return;
+                    }
+                    if pairs.answer[topic] != i {
+                        t.wrong = Some((topic, i));
+                        t.missed = true;
+                        self.sounds.play(Cue::Wrong);
+                        cx.notify();
+                        return;
                     }
                     t.joined[topic] = Some(i);
-                    t.joined.iter().all(Option::is_some).then(|| pairs.all_right(&t.joined))
+                    t.wrong = None;
+                    let done = t.joined.iter().all(Option::is_some);
+                    if !done {
+                        self.sounds.play(Cue::Reveal);
+                        cx.notify();
+                        return;
+                    }
+                    Some(!t.missed)
                 }
             },
             Ask::Tiles { tiles, .. } => {
@@ -937,6 +1008,8 @@ impl StudyView {
         if let Some(t) = &mut self.turn {
             t.recorded = true;
         }
+        // The tutor's card has been read once an answer is in.
+        self.tutor_card.clear();
         let Some(t) = &self.turn else { return };
         self.combo = r.combo;
         self.xp += r.xp;
@@ -1034,6 +1107,100 @@ impl StudyView {
     #[cfg(test)]
     pub fn kind_now(&self) -> Option<&'static str> {
         Some(self.turn.as_ref()?.ask.kind())
+    }
+
+    /// `n`: a note on this exercise; `N`: on all of them. The turn stays as
+    /// it is.
+    fn start_note(&mut self, all: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.noting.is_some() || (!all && self.turn.is_none()) {
+            return;
+        }
+        let hint = if all {
+            "Tu nota para todos los ejercicios (p. ej. «quiero más ejemplos»)"
+        } else {
+            "Tu nota sobre este ejercicio (p. ej. «la frase falsa era obvia»)"
+        };
+        let b = cx.new(|cx| AnswerBox::new(hint, cx));
+        window.focus(&b.focus_handle(cx), cx);
+        self.noting = Some((all, b));
+        cx.notify();
+    }
+
+    /// Enter in the note: kept, and a rule for the next exercises.
+    fn save_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((all, b)) = self.noting.take() else { return };
+        let text = b.read(cx).content.trim().to_string();
+        if !text.is_empty() {
+            let concept = self.turn.as_ref().filter(|_| !all).map(|t| (t.concept.id.clone(), t.ask.kind()));
+            let book = self
+                .turn
+                .as_ref()
+                .map(|t| t.concept.book_id.clone())
+                .or_else(|| self.scope.as_ref().map(|s| s.book_id.clone()));
+            let saved = self.store.borrow().add_study_note(
+                book.as_deref(),
+                concept.as_ref().map(|c| c.0.as_str()),
+                concept.as_ref().map(|c| c.1),
+                &text,
+                now_ms(),
+            );
+            self.note = Some(match saved {
+                Ok(_) => {
+                    self.notes_left += 1;
+                    "nota guardada: los próximos ejercicios la siguen (Ajustes → Reglas de los ejercicios)".into()
+                }
+                Err(e) => format!("no se pudo guardar la nota: {e}"),
+            });
+        }
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    fn cancel_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.noting = None;
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// The note being written, typed into (for tests).
+    #[cfg(test)]
+    pub fn notes_now(&self) -> (bool, usize) {
+        (self.noting.is_some(), self.notes_left)
+    }
+
+    /// The books of the turn and the queue, in order (for tests).
+    #[cfg(test)]
+    pub fn books_ahead(&self) -> Vec<String> {
+        self.turn.iter().map(|t| t.concept.book_id.clone()).chain(self.queue.iter().map(|c| c.book_id.clone())).collect()
+    }
+
+    /// The book line (for tests).
+    #[cfg(test)]
+    pub fn book_line(&self) -> Option<(String, usize)> {
+        self.book_now()
+    }
+
+    /// What the tutor's card says now (for tests).
+    #[cfg(test)]
+    pub fn tutor_card(&self) -> Vec<String> {
+        self.tutor_card.clone()
+    }
+
+    /// «Empareja» now: (topics joined, the wrong pair shown, a miss so far).
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    pub fn match_now(&self) -> Option<(usize, Option<(usize, usize)>, bool)> {
+        let t = self.turn.as_ref()?;
+        matches!(t.ask, Ask::Match { .. }).then(|| (t.joined.iter().flatten().count(), t.wrong, t.missed))
+    }
+
+    /// The keys of a wrong first pair: topic 1 with an idea not its own.
+    #[cfg(test)]
+    pub fn wrong_pair_keys(&self) -> Option<String> {
+        let t = self.turn.as_ref()?;
+        let Ask::Match { pairs, .. } = &t.ask else { return None };
+        let other = (0..pairs.claims.len()).find(|j| *j != pairs.answer[0])?;
+        Some(format!("1 {}", other + 1))
     }
 
     /// The keys that answer the current turn right, for tests.
@@ -1151,7 +1318,12 @@ impl Render for StudyView {
             .text_size(look().fs(13.0))
             .text_color(look().muted)
             .child(format!("Nivel {level} · {into}/{span} XP · racha {}", self.combo))
-            .child(format!("{} respondidas, {} bien · {due_left} pendientes", self.answered, self.right));
+            .child(format!(
+                "{} respondidas, {} bien · {due_left} pendientes{}",
+                self.answered,
+                self.right,
+                if self.notes_left > 0 { format!(" · ✎ {}", self.notes_left) } else { String::new() }
+            ));
         let bar = div()
             .h(px(4.0))
             .w_full()
@@ -1172,6 +1344,25 @@ impl Render for StudyView {
             }
             Some(t) => self.render_turn(t, cx).into_any_element(),
         };
+        let book_line = self.book_now().map(|(title, left)| {
+            div().text_size(look().fs(13.0)).text_color(look().text).child(if left == 0 {
+                format!("📖 «{title}» · la última de este libro")
+            } else {
+                format!("📖 «{title}» · quedan {left} más de este libro")
+            })
+        });
+        let tutor_card = (!self.tutor_card.is_empty()).then(|| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(look().sp(4.0))
+                .p(look().sp(12.0))
+                .rounded(look().r(8.0))
+                .bg(look().card)
+                .text_size(look().fs(13.0))
+                .child(div().text_color(look().text).child("El tutor ajustó:"))
+                .children(self.tutor_card.iter().map(|l| div().text_color(look().muted).child(l.clone())))
+        });
 
         let note = status
             .running
@@ -1181,19 +1372,37 @@ impl Render for StudyView {
         // What answers the turn is at its top; this line has the rest.
         let keys = match self.turn.as_ref().map(|t| (&t.ask, &t.phase)) {
             Some((Ask::Written { .. }, Phase::Asking)) => "Enter corregir · Tab no lo sé · Esc salir",
-            Some((_, Phase::Asking)) => "Tab no lo sé · Esc salir",
+            Some((_, Phase::Asking)) => "Tab no lo sé · n nota · Esc salir",
             Some((_, Phase::Marking)) => "corrigiendo…",
-            Some((ask, Phase::Revealed { .. })) if ask.self_graded() => "1-4 cambiar nota · Enter seguir · x descartar ejercicio",
-            Some((_, Phase::Revealed { .. })) => "Enter seguir · x descartar ejercicio",
+            Some((ask, Phase::Revealed { .. })) if ask.self_graded() => "1-4 cambiar nota · Enter seguir · n nota · x descartar ejercicio",
+            Some((_, Phase::Revealed { .. })) => "Enter seguir · n nota · x descartar ejercicio",
             Some((_, Phase::Rejecting { .. })) => "por qué (opcional) · Enter descartar",
-            None => "Esc volver",
+            None => "N nota para todos · Esc volver",
         };
+        let keys = if self.noting.is_some() { "Enter guarda la nota · Esc cancela" } else { keys };
+        let note_box = self.noting.as_ref().map(|(all, b)| {
+            div()
+                .key_context("StudyNote")
+                .on_action(cx.listener(|v, _: &SaveNote, window, cx| v.save_note(window, cx)))
+                .on_action(cx.listener(|v, _: &CancelNote, window, cx| v.cancel_note(window, cx)))
+                .flex()
+                .flex_col()
+                .gap(look().sp(4.0))
+                .child(
+                    div()
+                        .text_size(look().fs(12.0))
+                        .text_color(look().muted)
+                        .child(if *all { "✎ Nota para todos los ejercicios" } else { "✎ Nota sobre este ejercicio" }),
+                )
+                .child(b.clone())
+        });
 
         // While the answer box takes text, letters and digits are text: the
         // keys that act on a turn live in a context that only exists otherwise.
-        let typing = self.turn.as_ref().is_some_and(|t| {
-            matches!((&t.ask, &t.phase), (Ask::Written { .. }, Phase::Asking) | (_, Phase::Rejecting { .. }))
-        });
+        let typing = self.noting.is_some()
+            || self.turn.as_ref().is_some_and(|t| {
+                matches!((&t.ask, &t.phase), (Ask::Written { .. }, Phase::Asking) | (_, Phase::Rejecting { .. }))
+            });
         div()
             .key_context(if typing { "Study" } else { "Study StudyIdle" })
             .track_focus(&self.focus)
@@ -1202,6 +1411,8 @@ impl Render for StudyView {
             .on_action(cx.listener(|v, _: &Flip, _, cx| v.flip(cx)))
             .on_action(cx.listener(|v, _: &ShowPassage, _, cx| v.peek(cx)))
             .on_action(cx.listener(|v, _: &TakeBack, _, cx| v.take_back(cx)))
+            .on_action(cx.listener(|v, _: &AddNote, window, cx| v.start_note(false, window, cx)))
+            .on_action(cx.listener(|v, _: &AddSessionNote, window, cx| v.start_note(true, window, cx)))
             .on_action(cx.listener(|v, _: &Pick5, _, cx| v.pick(4, cx)))
             .on_action(cx.listener(|v, _: &Pick6, _, cx| v.pick(5, cx)))
             .on_action(cx.listener(Self::submit))
@@ -1228,7 +1439,10 @@ impl Render for StudyView {
                     .gap(look().sp(20.0))
                     .child(header)
                     .child(bar)
+                    .children(book_line)
+                    .children(tutor_card)
                     .child(body)
+                    .children(note_box)
                     .children(note)
                     .child(div().text_size(look().fs(12.0)).text_color(look().muted).child(keys)),
             )
@@ -1433,16 +1647,18 @@ impl StudyView {
                     }));
             }
             Ask::Match { pairs, .. } => {
-                let stage = match t.sel {
+                let stage = match (t.sel, t.wrong) {
                     _ if !asking => String::new(),
-                    None => "Elige un tema (1-3)".into(),
-                    Some(k) => format!("Ahora su idea para «{}» (1-3)", pairs.topics[k]),
+                    (None, Some((k, _))) => format!("Esa no era la idea de «{}». Elige un tema (1-3)", pairs.topics[k]),
+                    (None, None) => "Elige un tema (1-3)".into(),
+                    (Some(k), _) => format!("Ahora su idea para «{}» (1-3)", pairs.topics[k]),
                 };
                 let topics = pairs.topics.iter().enumerate().map(|(k, topic)| {
                     let joined = t.joined.get(k).copied().flatten();
                     let look = match (asking, joined) {
-                        (true, _) if t.sel == Some(k) => Look::Chosen,
-                        (true, Some(_)) => Look::Chosen,
+                        (true, Some(_)) => Look::Right,
+                        (true, None) if t.sel == Some(k) => Look::Chosen,
+                        (true, None) if t.wrong.is_some_and(|(w, _)| w == k) => Look::Wrong,
                         (true, None) => Look::Plain,
                         (false, Some(j)) if j == pairs.answer[k] => Look::Right,
                         (false, _) => Look::Wrong,
@@ -1458,7 +1674,8 @@ impl StudyView {
                 let claims = pairs.claims.iter().enumerate().map(|(j, claim)| {
                     let by = t.joined.iter().position(|x| *x == Some(j));
                     let look = match (asking, by) {
-                        (true, Some(_)) => Look::Chosen,
+                        (true, Some(_)) => Look::Right,
+                        (true, None) if t.wrong.is_some_and(|(_, w)| w == j) => Look::Wrong,
                         (true, None) => Look::Plain,
                         (false, Some(k)) if pairs.answer[k] == j => Look::Right,
                         (false, _) => Look::Wrong,

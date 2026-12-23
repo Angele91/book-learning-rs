@@ -18,9 +18,11 @@ use gpui::{
 
 use crate::theme::look;
 
+mod search;
+
 actions!(
     library,
-    [SelectNext, SelectPrevious, SelectUp, SelectDown, OpenSelected, ShowStats, ShowStudy, ToggleFinished, ShowMap, ShowSettings, StartReading, ShowRecap, RecapNext, RecapPrevious, RecapClose]
+    [SelectNext, SelectPrevious, SelectUp, SelectDown, OpenSelected, ShowStats, ShowStudy, ToggleFinished, ShowMap, ShowSettings, StartReading, ShowRecap, RecapNext, RecapPrevious, RecapClose, AddBooks]
 );
 
 /// Asks the app to open a book.
@@ -34,6 +36,14 @@ pub struct OpenAndRead(pub String);
 pub struct OpenSettings;
 /// Show this book's chapter map.
 pub struct OpenMap(pub String);
+/// Open a book at the page holding a search match.
+pub struct OpenHit {
+    pub book_id: String,
+    pub chapter: usize,
+    pub anchor: String,
+    /// Bytes of the anchor's text.
+    pub range: std::ops::Range<usize>,
+}
 
 /// The reader asked for the study screen.
 pub struct OpenStudy;
@@ -91,6 +101,15 @@ pub struct Library {
     /// for a cover with no colour to speak of (the band stays plain).
     tints: HashMap<String, Option<Hsla>>,
     _tints: Option<gpui::Task<()>>,
+    /// What the last «Añadir libro» did, shown under the screen's line.
+    notice: Option<String>,
+    _picker: Option<gpui::Task<()>>,
+    /// The search panel (⌘F), its box and its list.
+    search: Option<search::Search>,
+    search_box: gpui::Entity<crate::answer_box::AnswerBox>,
+    search_scroll: gpui::ScrollHandle,
+    /// Books being put in the search index, while they are.
+    indexing: Option<gpui::Task<()>>,
 }
 
 #[derive(Default)]
@@ -106,6 +125,7 @@ impl EventEmitter<OpenStats> for Library {}
 impl EventEmitter<OpenAndRead> for Library {}
 impl EventEmitter<OpenSettings> for Library {}
 impl EventEmitter<OpenMap> for Library {}
+impl EventEmitter<OpenHit> for Library {}
 impl EventEmitter<OpenStudy> for Library {}
 
 impl Focusable for Library {
@@ -168,7 +188,14 @@ impl Library {
     pub fn new(store: Rc<RefCell<Store>>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+        let search_box =
+            cx.new(|cx| crate::answer_box::AnswerBox::new("Buscar en todos los libros…", cx).single_line());
+        cx.observe(&search_box, |this, _, cx| this.run_search(cx)).detach();
         let mut lib = Library {
+            search: None,
+            search_box,
+            search_scroll: gpui::ScrollHandle::new(),
+            indexing: None,
             focus,
             store,
             entries: Vec::new(),
@@ -187,6 +214,8 @@ impl Library {
             week: Week::default(),
             tints: Default::default(),
             _tints: None,
+            notice: None,
+            _picker: None,
         };
         lib.refresh();
         // The weekly recap shows by itself once a week, when there is a week to show.
@@ -338,6 +367,50 @@ impl Library {
         self.read_lines();
     }
 
+    /// Asks for EPUB files and adds them to the library.
+    fn pick_books(&mut self, _: &AddBooks, _: &mut Window, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Añadir".into()),
+        });
+        self._picker = Some(cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = picked.await {
+                let _ = this.update(cx, |lib, cx| {
+                    lib.add_files(&paths);
+                    cx.notify();
+                });
+            }
+        }));
+    }
+
+    /// Copies each file into the data folder (next to the library's
+    /// database), then re-reads the library and says what happened.
+    pub(crate) fn add_files(&mut self, paths: &[PathBuf]) {
+        let Some(data) = self.store.borrow().path().and_then(|db| db.parent().map(PathBuf::from)) else {
+            self.notice = Some("No se pueden añadir libros a esta biblioteca.".into());
+            return;
+        };
+        let now = crate::measure::now_ms();
+        let (mut added, mut failed) = (Vec::new(), Vec::new());
+        for p in paths {
+            match crate::add_book::add(&self.store.borrow(), &data, p, now) {
+                Ok(b) => added.push(b.title),
+                Err(_) => failed.push(p.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned())),
+            }
+        }
+        self.refresh();
+        let mut notice = Vec::new();
+        if !added.is_empty() {
+            notice.push(format!("Añadido: {}.", added.join(", ")));
+        }
+        if !failed.is_empty() {
+            notice.push(format!("No es un EPUB legible: {}.", failed.join(", ")));
+        }
+        self.notice = (!notice.is_empty()).then(|| notice.join(" "));
+    }
+
     /// The screen's first line: its name and this week in one sentence, then
     /// a button for each thing the whole library does.
     fn top_row(&self, on_band: bool, recap: bool, cx: &mut Context<Self>) -> AnyElement {
@@ -381,6 +454,10 @@ impl Library {
                         .on_click(cx.listener(|this, _, window, cx| this.show_recap(&ShowRecap, window, cx))),
                 )
             })
+            .child(
+                button("tool-add", "Añadir libro", "a", Look::Quiet, true, on_band)
+                    .on_click(cx.listener(|this, _, window, cx| this.pick_books(&AddBooks, window, cx))),
+            )
             .child(
                 button("tool-stats", "Estadísticas", "e", Look::Quiet, true, on_band)
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(OpenStats))),
@@ -1316,7 +1393,7 @@ fn cover_tint(path: &str) -> Option<Hsla> {
 
 /// The reader's font, the book's own voice, from its CSS list: the first
 /// family that names a font rather than a kind of font.
-fn book_font() -> Option<SharedString> {
+pub(crate) fn book_font() -> Option<SharedString> {
     let css = crate::theme::reader_vars().font_family;
     let first = css.split(',').next()?.trim().trim_matches(|c| c == '\'' || c == '"').trim();
     let generic = first.starts_with("ui-") || matches!(first, "serif" | "sans-serif" | "monospace" | "system-ui" | "");
@@ -1324,7 +1401,8 @@ fn book_font() -> Option<SharedString> {
 }
 
 impl Render for Library {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let search = self.search_view(window, cx);
         // The book to resume's line (quick start), worked out before drawing.
         self.left_cache = self
             .rows
@@ -1355,7 +1433,10 @@ impl Render for Library {
             .when_some(tint, |d, t| {
                 d.bg(linear_gradient(180.0, linear_color_stop(t.alpha(0.55), 0.0), linear_color_stop(t.alpha(0.0), 1.0)))
             })
-            .child(self.top_row(tint.is_some(), recap_on, cx));
+            .child(self.top_row(tint.is_some(), recap_on, cx))
+            .when_some(self.notice.clone(), |d, n| {
+                d.child(div().mt(look().sp(12.0)).text_size(look().fs(13.0)).text_color(look().muted).child(n))
+            });
         // The closing card goes first while it shows.
         if let Some(card) = self.closing_view(cx) {
             band = band.child(div().mt(look().sp(24.0)).child(card));
@@ -1375,16 +1456,19 @@ impl Render for Library {
                 .text_size(look().fs(15.0))
                 .text_color(look().muted)
                 .child(if cfg!(feature = "legacy-import") {
-                    "Aún no hay libros. Tráelos de v1 con «bl-app import-v1»."
+                    "Aún no hay libros. Tráelos de v1 con «bl-app import-v1», o pulsa «Añadir libro» (a)."
                 } else {
-                    "Aún no hay libros. Añádelos con «bl-app add libro.epub»."
+                    "Aún no hay libros. Añádelos con «Añadir libro» (a)."
                 })
         });
         let recap = self.recap_view(cx);
 
-        div()
+        let screen = div()
             .key_context("Library")
             .track_focus(&self.focus)
+            .on_action(cx.listener(Self::toggle_search))
+            // A click outside the panel takes the keys from its box.
+            .on_action(cx.listener(|this, _: &crate::reader::SearchClose, window, cx| this.close_search(window, cx)))
             .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.step(1, cx)))
             .on_action(cx.listener(|this, _: &SelectPrevious, _, cx| this.step(-1, cx)))
             .on_action(cx.listener(|this, _: &SelectDown, _, cx| this.jump(1, cx)))
@@ -1401,6 +1485,7 @@ impl Render for Library {
             .on_action(cx.listener(|_, _: &ShowStats, _, cx| cx.emit(OpenStats)))
             .on_action(cx.listener(|_, _: &ShowStudy, _, cx| cx.emit(OpenStudy)))
             .on_action(cx.listener(Self::show_recap))
+            .on_action(cx.listener(Self::pick_books))
             .size_full()
             .relative()
             .bg(look().page)
@@ -1415,7 +1500,10 @@ impl Render for Library {
                     .children(shelf)
                     .children(empty),
             )
-            .children(recap)
+            .children(recap);
+        // The panel is beside the screen, not inside: letters typed in it are
+        // never the library's keys.
+        div().size_full().relative().child(screen).children(search)
     }
 }
 
@@ -1482,6 +1570,28 @@ mod tests {
 
     fn picked(lib: &Entity<Library>, cx: &mut gpui::VisualTestContext) -> Option<String> {
         lib.read_with(cx, |l, _| l.selected_entry().map(|i| l.entries[i].book.id.clone()))
+    }
+
+    #[gpui::test]
+    fn added_books_go_on_the_shelf_and_a_bad_file_is_named(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("bl-lib-add-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (good, bad) = (dir.join("good.epub"), dir.join("bad.epub"));
+        std::fs::write(&good, crate::add_book::tests::tiny_epub("Picked Up")).unwrap();
+        std::fs::write(&bad, b"plain text").unwrap();
+        let data = dir.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let store = Rc::new(RefCell::new(Store::open(data.join("library.db")).unwrap()));
+        let (lib, cx) = cx.add_window_view(|window, cx| Library::new(store.clone(), window, cx));
+        lib.update(cx, |l, _| l.add_files(&[good, bad]));
+        cx.run_until_parked();
+        lib.read_with(cx, |l, _| {
+            assert_eq!(l.entries.iter().map(|e| e.book.title.as_str()).collect::<Vec<_>>(), ["Picked Up"]);
+            assert_eq!(l.notice.as_deref(), Some("Añadido: Picked Up. No es un EPUB legible: bad.epub."));
+        });
+        assert!(cx.debug_bounds("tool-add").is_some(), "the library has an add button");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[gpui::test]

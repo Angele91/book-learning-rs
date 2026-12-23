@@ -92,6 +92,10 @@ pub fn voice_settings(store: &Store) -> Option<VoiceSettings> {
     })
 }
 
+/// Threads preparing audio ahead: enough for Fish's larger plans; the gate in
+/// `bl_voice::fish` keeps them within the account's.
+const WARM_WORKERS: usize = 16;
+
 /// The playing voice's queue and the preparer that fills the disk ahead of it.
 #[derive(Clone)]
 pub struct Voices {
@@ -109,12 +113,12 @@ pub fn synth_queue(data_dir: &Path) -> Voices {
     }
     let cache = AudioCache::new(data_dir.join("tts"), older);
     // The Keychain's own key, else the one v1 uses (read from v1's library).
-    let fish = keychain::fish_key()
-        .or_else(crate::legacy::v1_fish_key)
-        .and_then(|k| FishClient::new(k).ok());
+    // The key can change from Settings: the clients read it per sentence.
+    bl_voice::fish::set_key(keychain::fish_key().or_else(crate::legacy::v1_fish_key));
+    let fish = FishClient::shared().ok();
     let queue = Arc::new(SynthQueue::new(cache.clone(), fish.clone(), 4));
-    // Fish answers 4 at once for the price of 1 (v1's measure).
-    let warmer = Arc::new(Warmer::new(cache, fish, Some(queue.clone()), 4));
+    // The gate in bl_voice::fish keeps Fish within the plan; workers past it wait.
+    let warmer = Arc::new(Warmer::new(cache, fish, Some(queue.clone()), WARM_WORKERS));
     Voices { queue, warmer }
 }
 
@@ -159,6 +163,12 @@ impl Root {
         let settings_sub = cx.subscribe_in(&library, window, |this, _, _: &OpenSettings, window, cx| {
             this.show_settings(window, cx);
         });
+        let hit_sub = cx.subscribe_in(&library, window, |this, _, e: &crate::library::OpenHit, window, cx| {
+            this.open(&e.book_id, window, cx);
+            if let Screen::Reader(r) = &this.screen {
+                r.update(cx, |r, cx| r.go_to_match(e.chapter, e.anchor.clone(), e.range.clone(), window, cx));
+            }
+        });
         let study = {
             let st = store.borrow();
             let model = st.setting("anthropicModel").ok().flatten().map(|m| m.trim_matches('"').to_string());
@@ -174,7 +184,7 @@ impl Root {
             book_chars: Default::default(),
             library,
             screen: Screen::Library,
-            _subscriptions: vec![sub, stats_sub, study_sub, map_sub, settings_sub, read_sub],
+            _subscriptions: vec![sub, stats_sub, study_sub, map_sub, settings_sub, read_sub, hit_sub],
             _theme_watch: theme_watch,
         };
         // Development: BL_SCREEN=stats opens the statistics screen.
@@ -306,13 +316,16 @@ impl Root {
         let store = self.store.clone();
         let id = id.to_string();
         let lang = book.language.clone().unwrap_or_default();
+        let volume = crate::prefs::tts_volume(&self.store.borrow());
         let voice = settings.and_then(|s| {
             let player = bl_voice::Player::new().ok()?;
+            let mut r = ReadAloud::new(self.voices.queue.clone(), player, s.clone(), lang);
+            r.set_volume(volume);
             // Development: BL_VOLUME=0 reads silently (for screenshots and checks).
             if let Some(v) = std::env::var("BL_VOLUME").ok().and_then(|v| v.parse().ok()) {
-                player.set_volume(v);
+                r.set_volume(v);
             }
-            Some((ReadAloud::new(self.voices.queue.clone(), player, s.clone(), lang), s))
+            Some((r, s))
         });
         let jobs = self.study.clone();
         let warmer = self.voices.warmer.clone();
@@ -697,6 +710,178 @@ mod tests {
     }
 
     #[gpui::test]
+    fn shift_e_draws_the_books_entities_and_takes_them_away(cx: &mut TestAppContext) {
+        let Some(epub) = some_epub() else { return };
+        let store = store_with(&epub);
+        let mention = |block: &str| bl_store::entities::Mention {
+            chapter_index: 0,
+            block_id: block.into(),
+            start: 0,
+            end: 1,
+            text: "Ninon".into(),
+            label: "person".into(),
+            probability: 0.9,
+        };
+        let labels = bl_entities::labels_signature(bl_entities::LABELS);
+        store
+            .borrow_mut()
+            .store_chapter_mentions("bk", 0, &[mention("b0000"), mention("b0001"), mention("b0002")], bl_entities::model::MODEL_ID, &labels, 1)
+            .unwrap();
+        cx.update(keys);
+        let dir = std::env::temp_dir().join(format!("bl-app-entities-{}", std::process::id()));
+        let voices = synth_queue(&dir);
+        let (root, cx) = cx.add_window_view(|window, cx| Root::new(store.clone(), voices, window, cx));
+        cx.simulate_keystrokes("enter");
+        let reader = root.read_with(cx, |r, _| match &r.screen {
+            Screen::Reader(r) => r.clone(),
+            _ => panic!("the book should be open"),
+        });
+        assert_eq!(reader.read_with(cx, |r, _| r.entities_shown()), None, "off by default");
+        cx.simulate_keystrokes("shift-e");
+        assert_eq!(reader.read_with(cx, |r, _| r.entities_shown()), Some((vec![1, 0, 0, 0, 0], 0)));
+        cx.simulate_keystrokes("shift-e");
+        assert_eq!(reader.read_with(cx, |r, _| r.entities_shown()), None, "⇧E again puts them away");
+    }
+
+    #[gpui::test]
+    fn the_entities_panel_lists_jumps_and_corrects(cx: &mut TestAppContext) {
+        let Some(epub) = some_epub() else { return };
+        let store = store_with(&epub);
+        let mention = |block: &str, text: &str, label: &str, p: f64| bl_store::entities::Mention {
+            chapter_index: 0,
+            block_id: block.into(),
+            start: 0,
+            end: 1,
+            text: text.into(),
+            label: label.into(),
+            probability: p,
+        };
+        let mut ms = Vec::new();
+        for b in ["b0000", "b0001", "b0002"] {
+            ms.push(mention(b, "Ninon", "person", 0.9));
+            ms.push(mention(b, "aura", "concept", 0.3));
+        }
+        let labels = bl_entities::labels_signature(bl_entities::LABELS);
+        store.borrow_mut().store_chapter_mentions("bk", 0, &ms, bl_entities::model::MODEL_ID, &labels, 1).unwrap();
+        cx.update(keys);
+        let dir = std::env::temp_dir().join(format!("bl-app-entity-panel-{}", std::process::id()));
+        let voices = synth_queue(&dir);
+        let (root, cx) = cx.add_window_view(|window, cx| Root::new(store.clone(), voices, window, cx));
+        cx.simulate_keystrokes("enter");
+        let reader = root.read_with(cx, |r, _| match &r.screen {
+            Screen::Reader(r) => r.clone(),
+            _ => panic!("the book should be open"),
+        });
+        let rows = |cx: &mut gpui::VisualTestContext| {
+            reader.read_with(cx, |r, _| {
+                r.entity_rows().into_iter().map(|(n, s)| format!("{n}:{s}")).collect::<Vec<_>>()
+            })
+        };
+        cx.simulate_keystrokes("shift-l");
+        assert_eq!(rows(cx), ["Ninon:person", "aura:below"], "the hidden one is listed, under the threshold");
+        assert!(reader.read_with(cx, |r, _| r.entities_shown().is_some()), "the panel draws them too");
+
+        cx.simulate_keystrokes("backspace");
+        assert_eq!(rows(cx), ["aura:below", "Ninon:removed"]);
+        assert_eq!(reader.read_with(cx, |r, _| r.entities_shown()), Some((vec![0, 0, 0, 0, 0], 2)));
+        // Still selected after moving: t gives it a type, which shows it again.
+        cx.simulate_keystrokes("t");
+        assert_eq!(rows(cx), ["Ninon:place", "aura:below"]);
+        assert_eq!(
+            store.borrow().entity_overrides("bk").unwrap()["person:ninon"],
+            bl_store::entities::EntityOverride::Label("place".into())
+        );
+        cx.simulate_keystrokes("down t");
+        assert_eq!(rows(cx), ["Ninon:place", "aura:work"], "a new type beats the threshold");
+
+        cx.simulate_keystrokes("enter");
+        assert_eq!(reader.read_with(cx, |r, _| r.position().0), 0, "Enter goes to its mention");
+        cx.simulate_keystrokes("escape");
+        assert!(reader.read_with(cx, |r, _| r.entity_rows().len() == 2 && r.entities_shown().is_some()), "Esc closes the panel; the entities stay drawn");
+        root.read_with(cx, |r, _| assert!(matches!(r.screen, Screen::Reader(_))));
+    }
+
+    #[gpui::test]
+    fn the_panel_changes_a_kinds_rules_and_takes_a_description_and_the_page_shows_it(cx: &mut TestAppContext) {
+        let Some(epub) = some_epub() else { return };
+        let store = store_with(&epub);
+        let mention = |block: &str, text: &str, label: &str, p: f64| bl_store::entities::Mention {
+            chapter_index: 0,
+            block_id: block.into(),
+            start: 0,
+            end: 1,
+            text: text.into(),
+            label: label.into(),
+            probability: p,
+        };
+        let ms: Vec<_> = ["b0000", "b0001", "b0002"].iter().map(|b| mention(b, "aura", "concept", 0.52)).collect();
+        let labels = bl_entities::labels_signature(bl_entities::LABELS);
+        store.borrow_mut().store_chapter_mentions("bk", 0, &ms, bl_entities::model::MODEL_ID, &labels, 1).unwrap();
+        cx.update(keys);
+        let dir = std::env::temp_dir().join(format!("bl-app-entity-rules-{}", std::process::id()));
+        let voices = synth_queue(&dir);
+        let (root, cx) = cx.add_window_view(|window, cx| Root::new(store.clone(), voices, window, cx));
+        cx.simulate_keystrokes("enter");
+        let reader = root.read_with(cx, |r, _| match &r.screen {
+            Screen::Reader(r) => r.clone(),
+            _ => panic!("the book should be open"),
+        });
+        let rows = |cx: &mut gpui::VisualTestContext| {
+            reader.read_with(cx, |r, _| r.entity_rows().into_iter().map(|(n, s)| format!("{n}:{s}")).collect::<Vec<_>>())
+        };
+        cx.simulate_keystrokes("shift-l");
+        assert_eq!(rows(cx), ["aura:below"], "0.52 is under the concepts' 0.55");
+        cx.simulate_keystrokes("-");
+        assert_eq!(rows(cx), ["aura:concept"], "a lower threshold shows it");
+        assert_eq!(store.borrow().entity_kind_settings().unwrap()["concept"].threshold, Some(0.5));
+        cx.simulate_keystrokes("-");
+        assert_eq!(store.borrow().entity_kind_settings().unwrap()["concept"].threshold, Some(0.5), "never under the model's floor");
+        cx.simulate_keystrokes("]");
+        assert_eq!(rows(cx), ["aura:below"], "three mentions are not enough for a minimum of four");
+        cx.simulate_keystrokes("[");
+        assert_eq!(rows(cx), ["aura:concept"]);
+
+        cx.simulate_keystrokes("e");
+        cx.simulate_input("Un halo.");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(store.borrow().entity_descriptions("bk").unwrap()["concept:aura"], "Un halo.");
+        cx.simulate_keystrokes("e");
+        assert_eq!(reader.read_with(cx, |r, cx| r.description_text(cx)), "Un halo.", "e starts from what is there");
+        cx.simulate_keystrokes("escape");
+        assert_eq!(rows(cx), ["aura:concept"], "Esc leaves the box, not the panel");
+
+        cx.simulate_keystrokes("escape");
+        let named = reader.update_in(cx, |r, window, cx| r.hover_first_mention(window, cx));
+        assert_eq!(named.as_deref(), Some("aura"), "the pointer on a mention shows its tooltip");
+    }
+
+    #[gpui::test]
+    fn esc_asks_between_ending_the_session_and_the_library(cx: &mut TestAppContext) {
+        let Some(epub) = some_epub() else { return };
+        let store = store_with(&epub);
+        cx.update(keys);
+        let dir = std::env::temp_dir().join(format!("bl-app-leaving-{}", std::process::id()));
+        let voices = synth_queue(&dir);
+        let (root, cx) = cx.add_window_view(|window, cx| Root::new(store.clone(), voices, window, cx));
+        let reader = |cx: &mut gpui::VisualTestContext| {
+            root.read_with(cx, |r, _| match &r.screen {
+                Screen::Reader(r) => r.clone(),
+                _ => panic!("the book should be open"),
+            })
+        };
+        cx.simulate_keystrokes("enter b s");
+        assert!(!reader(cx).read_with(cx, |r, _| r.leaving_shown()), "b and s do nothing while reading");
+        cx.simulate_keystrokes("escape");
+        assert!(reader(cx).read_with(cx, |r, _| r.leaving_shown()), "Esc shows the choice");
+        cx.simulate_keystrokes("s");
+        assert!(!reader(cx).read_with(cx, |r, _| r.leaving_shown()), "s goes back to the book");
+        cx.simulate_keystrokes("escape b");
+        root.read_with(cx, |r, _| assert!(matches!(r.screen, Screen::Library), "b: the library"));
+        cx.simulate_keystrokes("enter escape enter");
+        root.read_with(cx, |r, _| assert!(matches!(r.screen, Screen::Summary(_)), "Enter: the session's summary"));
+    }
+
+    #[gpui::test]
     fn study_answers_true_false_by_key_and_typing_is_never_a_key(cx: &mut TestAppContext) {
         use bl_store::study::NewConcept;
         let store = Rc::new(RefCell::new(Store::open_in_memory().unwrap()));
@@ -816,6 +1001,151 @@ mod tests {
     }
 
     #[gpui::test]
+    fn the_footer_says_the_time_left_once_there_is_a_pace(cx: &mut TestAppContext) {
+        // Two chapters of one page and six characters each.
+        let dir = std::env::temp_dir().join(format!("bl-app-left-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let epub = dir.join("tiny.epub");
+        std::fs::write(&epub, crate::add_book::tests::tiny_epub("Tiny")).unwrap();
+        let store = store_with(&epub.display().to_string());
+        store
+            .borrow()
+            .set_progress("bk", &Progress { chapter_index: 0, block_id: None, ratio: 0.0, updated_at: 2 })
+            .unwrap();
+        cx.update(keys);
+        let voices = synth_queue(&dir);
+        let (root, cx) = cx.add_window_view(|window, cx| Root::new(store.clone(), voices, window, cx));
+        cx.simulate_keystrokes("enter");
+        let reader = root.read_with(cx, |r, _| match &r.screen {
+            Screen::Reader(r) => r.clone(),
+            _ => panic!("the book should be open"),
+        });
+        let shown = |cx: &mut gpui::VisualTestContext| reader.update_in(cx, |r, window, _| r.time_left_shown(window));
+        assert_eq!(shown(cx), None, "a new reader has no pace");
+        // Three sessions at one character a minute.
+        for at in 0..3 {
+            let draft = bl_core::session::SessionDraft {
+                book_id: "bk".into(),
+                chapter_index: 0,
+                started_at: at * 100_000,
+                ended_at: at * 100_000 + 60_000,
+                active_ms: 60_000,
+                listened_ms: 60_000,
+                seen: vec!["b0001".into()],
+                page_turns: 0,
+                tz_offset_min: 0,
+                finished: false,
+            };
+            store.borrow_mut().record_session(&draft, &[("b0001".to_string(), 1)].into()).unwrap();
+        }
+        // The pace is read again when the page turns.
+        cx.simulate_keystrokes("right");
+        assert_eq!(shown(cx).as_deref(), Some("Quedan 6 min del capítulo · 6 min del libro"));
+        cx.simulate_keystrokes("left");
+        assert_eq!(shown(cx).as_deref(), Some("Quedan 6 min del capítulo · 12 min del libro"));
+    }
+
+    #[gpui::test]
+    fn cmd_f_finds_a_phrase_and_enter_opens_its_page(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("bl-app-search-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let epub = dir.join("tiny.epub");
+        // A second chapter of several pages, the phrase on its last one.
+        let body = format!("{}<p>Era un rocín flaco.</p>", "<p>Relleno de la página.</p>".repeat(200));
+        std::fs::write(&epub, crate::add_book::tests::tiny_epub_with("Tiny", &body)).unwrap();
+        let store = store_with(&epub.display().to_string());
+        store
+            .borrow()
+            .set_progress("bk", &Progress { chapter_index: 0, block_id: None, ratio: 0.0, updated_at: 2 })
+            .unwrap();
+        cx.update(keys);
+        let voices = synth_queue(&dir);
+        let (root, cx) = cx.add_window_view(|window, cx| Root::new(store.clone(), voices, window, cx));
+        cx.simulate_keystrokes("enter");
+        let reader = root.read_with(cx, |r, _| match &r.screen {
+            Screen::Reader(r) => r.clone(),
+            _ => panic!("the book should be open"),
+        });
+        cx.simulate_keystrokes("secondary-f");
+        cx.simulate_input("ROCIN FLACO");
+        assert_eq!(reader.read_with(cx, |r, _| r.search_state()), Some((1, 0)));
+        cx.simulate_keystrokes("enter");
+        assert_eq!(reader.read_with(cx, |r, _| r.search_state()), None, "the panel closes");
+        let (chapter, page) = reader.read_with(cx, |r, _| r.position());
+        assert_eq!(chapter, 1);
+        assert!(page > 0, "not just the chapter's start");
+        let shown = reader.update_in(cx, |r, _, _| r.blocks_on_page());
+        assert!(shown.contains(&"b0200".to_string()), "{shown:?}");
+
+        // Esc closes it, and typing in it is never a reader key.
+        cx.simulate_keystrokes("secondary-f");
+        cx.simulate_input("e o t");
+        cx.simulate_keystrokes("escape");
+        assert_eq!(reader.read_with(cx, |r, _| (r.search_state(), r.position())), (None, (chapter, page)));
+    }
+
+    #[gpui::test]
+    fn cmd_f_in_the_library_searches_every_book_and_enter_opens_the_hit(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("bl-app-library-search-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Rc::new(RefCell::new(Store::open_in_memory().unwrap()));
+        // Neither is indexed yet. The second's phrases are on its second
+        // chapter's first and last pages.
+        let filler = "<p>Relleno de la página.</p>".repeat(200);
+        let long = format!("<p>El rocín de antes.</p>{filler}<p>Era un rocín flaco.</p>");
+        for (id, title, body, added_at) in
+            [("one", "Uno", "<p>Un rocín.</p>".to_string(), 2), ("two", "Dos", long, 1)]
+        {
+            let epub = dir.join(format!("{id}.epub"));
+            std::fs::write(&epub, crate::add_book::tests::tiny_epub_with(title, &body)).unwrap();
+            let book = Book {
+                id: id.into(),
+                title: title.into(),
+                author: Some("A. Writer".into()),
+                language: Some("es".into()),
+                file_path: epub.display().to_string(),
+                cover_path: None,
+                added_at,
+                last_opened_at: None,
+                spine_count: 2,
+            };
+            library::upsert_book(store.borrow().conn(), &book).unwrap();
+        }
+        cx.update(keys);
+        let voices = synth_queue(&dir);
+        let (root, cx) = cx.add_window_view(|window, cx| Root::new(store.clone(), voices, window, cx));
+        let library = root.read_with(cx, |r, _| r.library.clone());
+        cx.simulate_keystrokes("secondary-f");
+        // Letters that are library keys are only typed.
+        cx.simulate_input("ROCIN");
+        cx.run_until_parked();
+        let state = library.read_with(cx, |l, _| l.search_state());
+        assert_eq!(state, Some((vec![("Uno".to_string(), 1), ("Dos".to_string(), 2)], 0)));
+        cx.simulate_keystrokes("down down enter");
+        let reader = root.read_with(cx, |r, _| match &r.screen {
+            Screen::Reader(r) => r.clone(),
+            _ => panic!("the book should be open"),
+        });
+        assert_eq!(reader.read_with(cx, |r, _| r.book_id().to_string()), "two");
+        let (chapter, page) = reader.read_with(cx, |r, _| r.position());
+        assert_eq!(chapter, 1);
+        assert!(page > 0, "not just the chapter's start");
+        let shown = reader.update_in(cx, |r, _, _| r.blocks_on_page());
+        assert!(shown.contains(&"b0201".to_string()), "{shown:?}");
+
+        // Back in the library the panel is gone; ⌘F and Esc both close it.
+        cx.simulate_keystrokes("escape b");
+        assert_eq!(library.read_with(cx, |l, _| l.search_state()), None);
+        for close in ["secondary-f", "escape"] {
+            cx.simulate_keystrokes("secondary-f");
+            assert!(library.read_with(cx, |l, _| l.search_state()).is_some());
+            cx.simulate_keystrokes(close);
+            assert_eq!(library.read_with(cx, |l, _| l.search_state()), None, "{close}");
+        }
+        assert!(root.read_with(cx, |r, _| matches!(r.screen, Screen::Library)));
+    }
+
+    #[gpui::test]
     fn past_the_last_page_the_book_asks_and_only_the_reader_marks_it(cx: &mut TestAppContext) {
         let Some(epub) = some_epub() else { return };
         let store = store_with(&epub);
@@ -878,7 +1208,7 @@ mod tests {
         let (root, cx) = cx.add_window_view(|window, cx| Root::new(store.clone(), voices, window, cx));
         assert_eq!(theme::current().id, "dark");
         // Settings → the theme row → the next theme.
-        cx.simulate_keystrokes(", down down down right");
+        cx.simulate_keystrokes(", down down down down down down down right");
         assert_eq!(theme::current().id, "light");
         assert_eq!(theme::look().page, Theme::light().look.page, "the whole app is drawn with it");
         assert_eq!(theme::chosen_id(&store.borrow()), "light", "and it is kept");
@@ -1044,9 +1374,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("bl-app-back-{}", std::process::id()));
         let voices = synth_queue(&dir);
         let (root, cx) = cx.add_window_view(|window, cx| Root::new(store.clone(), voices, window, cx));
-        cx.simulate_keystrokes("enter o escape escape");
+        cx.simulate_keystrokes("enter o escape escape b");
         root.read_with(cx, |r, _| assert!(matches!(r.screen, Screen::Library), "Esc closes the contents, then the book"));
-        cx.simulate_keystrokes("enter shift-h escape escape");
+        cx.simulate_keystrokes("enter shift-h escape escape b");
         root.read_with(cx, |r, _| assert!(matches!(r.screen, Screen::Library), "and the same past the highlights"));
     }
 
@@ -1196,6 +1526,163 @@ mod tests {
     }
 
     #[gpui::test]
+    fn the_tutor_says_what_it_changed_until_the_first_answer(cx: &mut TestAppContext) {
+        cx.update(keys);
+        let store = study_chapter();
+        only(&store.borrow(), &[crate::plugins::true_false::MANIFEST.id, crate::plugins::tutor::MANIFEST.id]);
+        // Twenty right true/false answers this week: mastered.
+        let now = crate::measure::now_ms();
+        for i in 0..20 {
+            store
+                .borrow()
+                .conn()
+                .execute(
+                    "INSERT INTO attempts (id, concept_id, kind, grade, answered_at) VALUES (?1, 'c', 'tf', 'good', ?2)",
+                    rusqlite::params![format!("a{i}"), now - 1000 - i],
+                )
+                .unwrap();
+        }
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            crate::study_view::StudyView::new(store.clone(), crate::study_jobs::StudyJobs::disabled(), window, cx)
+        });
+        let card = view.read_with(cx, |v, _| v.tutor_card());
+        assert!(card.iter().any(|l| l.starts_with("Menos «Verdadero o falso»")), "{card:?}");
+        let keys = view.read_with(cx, |v, _| v.right_keys());
+        cx.simulate_keystrokes(&keys);
+        assert!(view.read_with(cx, |v, _| v.tutor_card()).is_empty(), "gone after the first answer");
+        // Opened again with nothing new: nothing to say.
+        let (again, cx) = cx.add_window_view(|window, cx| {
+            crate::study_view::StudyView::new(store.clone(), crate::study_jobs::StudyJobs::disabled(), window, cx)
+        });
+        assert!(again.read_with(cx, |v, _| v.tutor_card()).is_empty());
+        // Off: no card and no weights.
+        crate::plugins::set(&store.borrow(), crate::plugins::tutor::MANIFEST.id, false);
+        store.borrow().set_setting("tutorProfile", "{}").unwrap();
+        let (off, cx) = cx.add_window_view(|window, cx| {
+            crate::study_view::StudyView::new(store.clone(), crate::study_jobs::StudyJobs::disabled(), window, cx)
+        });
+        assert!(off.read_with(cx, |v, _| v.tutor_card()).is_empty(), "off: no card");
+    }
+
+    #[gpui::test]
+    fn a_note_during_an_exercise_keeps_the_turn_and_becomes_a_rule(cx: &mut TestAppContext) {
+        cx.update(keys);
+        let store = study_chapter();
+        only(&store.borrow(), &[crate::plugins::true_false::MANIFEST.id]);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            crate::study_view::StudyView::new(store.clone(), crate::study_jobs::StudyJobs::disabled(), window, cx)
+        });
+        let kind = view.read_with(cx, |v, _| v.kind_now());
+        cx.simulate_keystrokes("n");
+        assert_eq!(view.read_with(cx, |v, _| v.notes_now()), (true, 0), "n opens the note");
+        // Letters are text while noting: v does not answer.
+        cx.simulate_input("vale, la falsa era obvia");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(view.read_with(cx, |v, _| v.notes_now()), (false, 1));
+        assert_eq!(view.read_with(cx, |v, _| v.kind_now()), kind, "the exercise is still there");
+        assert_eq!(store.borrow().answered_since(0).unwrap().0, 0, "and not answered");
+        let (concept, ex_kind): (Option<String>, Option<String>) = store
+            .borrow()
+            .conn()
+            .query_row("SELECT concept_id, exercise_kind FROM study_notes", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert!(concept.is_some());
+        assert_eq!(ex_kind.as_deref(), Some("tf"));
+        assert_eq!(store.borrow().active_rules("bk").unwrap(), vec!["vale, la falsa era obvia".to_string()]);
+        // N: a note for every exercise; Esc drops one being written.
+        cx.simulate_keystrokes("shift-n");
+        cx.simulate_input("más ejemplos");
+        cx.simulate_keystrokes("enter");
+        cx.simulate_keystrokes("n");
+        cx.simulate_input("no");
+        cx.simulate_keystrokes("escape");
+        assert_eq!(view.read_with(cx, |v, _| v.notes_now()), (false, 2), "Esc keeps nothing");
+        let general: Option<String> = store
+            .borrow()
+            .conn()
+            .query_row("SELECT concept_id FROM study_notes WHERE text = 'más ejemplos'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(general, None, "N is for every exercise");
+    }
+
+    #[gpui::test]
+    fn grouped_by_book_one_books_exercises_come_together(cx: &mut TestAppContext) {
+        use bl_store::study::NewConcept;
+        cx.update(keys);
+        let store = study_chapter();
+        library::upsert_book(
+            store.borrow().conn(),
+            &Book {
+                id: "bk2".into(),
+                title: "Otro".into(),
+                author: None,
+                language: Some("es".into()),
+                file_path: "/y".into(),
+                cover_path: None,
+                added_at: 1,
+                last_opened_at: None,
+                spine_count: 1,
+            },
+        )
+        .unwrap();
+        let concept = |claim: &str| NewConcept {
+            anchor_id: "b0001".into(),
+            claim: claim.into(),
+            context: None,
+            topic: "tema".into(),
+            source_quote: claim.into(),
+            importance: 2,
+            false_statement: Some(format!("Nunca: {claim}")),
+            question: None,
+            why: None,
+            suspended: None,
+        };
+        let two = [concept("Una idea del otro libro."), concept("Otra idea del otro libro.")];
+        store.borrow_mut().store_unit("bk2", 0, "", &two, 1, 0).unwrap();
+        only(&store.borrow(), &[crate::plugins::true_false::MANIFEST.id]);
+        crate::plugins::set(&store.borrow(), crate::plugins::by_book::MANIFEST.id, true);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            crate::study_view::StudyView::new(store.clone(), crate::study_jobs::StudyJobs::disabled(), window, cx)
+        });
+        let books = view.read_with(cx, |v, _| v.books_ahead());
+        assert_eq!(books.len(), 5);
+        let switches = books.windows(2).filter(|w| w[0] != w[1]).count();
+        assert_eq!(switches, 1, "each book's ideas together: {books:?}");
+        let (title, left) = view.read_with(cx, |v, _| v.book_line()).expect("the book is named");
+        assert!(title == "Libro" || title == "Otro");
+        assert_eq!(left, if title == "Libro" { 2 } else { 1 });
+        // Off: no line.
+        crate::plugins::set(&store.borrow(), crate::plugins::by_book::MANIFEST.id, false);
+        assert_eq!(view.read_with(cx, |v, _| v.book_line()), None);
+    }
+
+    #[gpui::test]
+    fn a_pair_says_at_once_if_it_is_right_and_a_wrong_one_makes_a_miss(cx: &mut TestAppContext) {
+        cx.update(keys);
+        let store = study_chapter();
+        only(&store.borrow(), &[crate::plugins::match_pairs::MANIFEST.id]);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            crate::study_view::StudyView::new(store.clone(), crate::study_jobs::StudyJobs::disabled(), window, cx)
+        });
+        assert!(view.update_in(cx, |v, window, cx| v.ask_as("match", window, cx)));
+        let wrong = view.read_with(cx, |v, _| v.wrong_pair_keys()).unwrap();
+        cx.simulate_keystrokes(&wrong);
+        let (joined, shown, missed) = view.read_with(cx, |v, _| v.match_now()).unwrap();
+        assert_eq!(joined, 0, "a wrong pair does not stay");
+        assert!(shown.is_some(), "it shows as wrong right away");
+        assert!(missed);
+        let right = view.read_with(cx, |v, _| v.right_keys());
+        let first: String = right.split(' ').take(2).collect::<Vec<_>>().join(" ");
+        cx.simulate_keystrokes(&first);
+        let (joined, shown, _) = view.read_with(cx, |v, _| v.match_now()).unwrap();
+        assert_eq!((joined, shown), (1, None), "a right pair stays, and the red goes");
+        let rest: String = right.split(' ').skip(2).collect::<Vec<_>>().join(" ");
+        cx.simulate_keystrokes(&rest);
+        let (answered, right_ones) = store.borrow().answered_since(0).unwrap();
+        assert_eq!((answered, right_ones), (1, 0), "finished, but a miss");
+    }
+
+    #[gpui::test]
     fn with_every_exercise_off_true_false_still_asks(cx: &mut TestAppContext) {
         cx.update(keys);
         let store = study_chapter();
@@ -1254,12 +1741,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("bl-app-close-{}", std::process::id()));
         let voices = synth_queue(&dir);
         let (root, cx) = cx.add_window_view(|window, cx| Root::new(store.clone(), voices, window, cx));
-        cx.simulate_keystrokes("enter escape");
+        cx.simulate_keystrokes("enter escape b");
         let shown = |cx: &mut gpui::VisualTestContext| root.read_with(cx, |r, cx| r.library.read(cx).closing_shown());
         assert!(shown(cx), "on: the summary shows");
         crate::plugins::set(&store.borrow(), crate::plugins::close_summary::MANIFEST.id, false);
         root.update(cx, |r, cx| r.library.update(cx, |l, _| l.closing = None));
-        cx.simulate_keystrokes("enter escape");
+        cx.simulate_keystrokes("enter escape b");
         assert!(!shown(cx), "off: nothing");
     }
 
@@ -1300,8 +1787,17 @@ mod tests {
         let count = || store.borrow().highlights("bk", chapter).unwrap().len();
         cx.simulate_click(at, gpui::Modifiers::none());
         assert_eq!(count(), 1, "the clicked sentence is highlighted");
+        assert!(reader.read_with(cx, |r, _| r.flashing()), "and flashes for a moment");
+        cx.executor().advance_clock(crate::plugins::catch_sentences::FLASH * 2);
+        cx.run_until_parked();
+        assert!(!reader.read_with(cx, |r, _| r.flashing()), "then stops");
         cx.simulate_click(at, gpui::Modifiers::none());
         assert_eq!(count(), 0, "and a second click takes it back");
+        // Switched off, a catch leaves no trace.
+        crate::plugins::set(&store.borrow(), crate::plugins::catch_sentences::MANIFEST.id, false);
+        cx.simulate_click(at, gpui::Modifiers::none());
+        assert_eq!(count(), 1);
+        assert!(!reader.read_with(cx, |r, _| r.flashing()), "no flash with the plugin off");
     }
 
     #[gpui::test]
@@ -1341,6 +1837,11 @@ mod tests {
         assert!(chapter < 3, "k on a chapter's first sentence goes back a chapter, not to the same sentence");
         let (h, len) = reader.read_with(cx, |r, _| r.voice_at()).expect("the voice reads on");
         assert_eq!(h, len - 1, "from the previous chapter's last sentence");
+        cx.simulate_keystrokes("- -");
+        assert_eq!(reader.read_with(cx, |r, _| r.voice_volume()), Some(0.8), "- lowers the voice a tenth");
+        assert_eq!(crate::prefs::tts_volume(&store.borrow()), 0.8, "and it is kept");
+        cx.simulate_keystrokes("=");
+        assert_eq!(reader.read_with(cx, |r, _| r.voice_volume()), Some(0.9));
     }
 
     #[gpui::test]
@@ -1367,6 +1868,8 @@ mod tests {
         assert!(p.chapter_index >= 3, "starts where the library said: chapter 4");
 
         cx.simulate_keystrokes("escape");
-        root.read_with(cx, |r, _| assert!(matches!(r.screen, Screen::Library), "Esc goes back"));
+        root.read_with(cx, |r, _| assert!(matches!(r.screen, Screen::Reader(_)), "Esc asks first"));
+        cx.simulate_keystrokes("escape");
+        root.read_with(cx, |r, _| assert!(matches!(r.screen, Screen::Library), "Esc again goes back"));
     }
 }

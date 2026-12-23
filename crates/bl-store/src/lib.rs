@@ -23,13 +23,22 @@ pub const MIGRATIONS: &[(u32, &str)] = &[
     (8, include_str!("../migrations/0008_streak_guards.sql")),
     (9, include_str!("../migrations/0009_concept_reasons.sql")),
     (10, include_str!("../migrations/0010_entities.sql")),
+    (11, include_str!("../migrations/0011_entity_overrides.sql")),
+    (12, include_str!("../migrations/0012_entity_writing.sql")),
+    (13, include_str!("../migrations/0013_entity_labels.sql")),
+    (14, include_str!("../migrations/0014_entity_kind_settings.sql")),
+    (15, include_str!("../migrations/0015_study_notes.sql")),
+    (16, include_str!("../migrations/0016_search.sql")),
+    (17, include_str!("../migrations/0017_definitions.sql")),
 ];
 
+pub mod dictionary;
 pub mod entities;
 pub mod highlights;
 pub mod library;
 pub mod outline;
 pub mod reading;
+pub mod search;
 pub mod study;
 pub use library::{Book, LibraryEntry, Progress};
 

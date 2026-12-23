@@ -4,6 +4,8 @@
 //! back before anything reaches the reader.
 
 pub mod client;
+pub mod dictionary;
+pub mod entities;
 pub mod keychain;
 pub mod marking;
 pub mod outline;

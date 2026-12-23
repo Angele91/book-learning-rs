@@ -13,7 +13,8 @@ use std::collections::{HashMap, VecDeque};
 use std::num::{NonZeroU16, NonZeroU32};
 use std::sync::{Arc, Condvar, Mutex};
 
-use crate::{AudioCache, Clip, VoiceError, fish::FishClient, system, wav};
+use crate::fish::{FishClient, Priority as FishPriority};
+use crate::{AudioCache, Clip, VoiceError, system, wav};
 
 /// One sentence to make audible.
 #[derive(Debug, Clone, PartialEq)]
@@ -43,6 +44,8 @@ pub enum Priority {
 pub enum Source {
     Cache,
     Fish,
+    /// Kokoro, on this machine.
+    Local,
     System,
 }
 
@@ -81,7 +84,7 @@ fn id(r: &Request) -> Id {
 
 #[derive(Default)]
 struct State {
-    pending: VecDeque<(Request, Arc<Slot>)>,
+    pending: VecDeque<(Request, Priority, Arc<Slot>)>,
     slots: HashMap<Id, Arc<Slot>>,
     /// Requests a worker is producing now.
     running: usize,
@@ -124,19 +127,16 @@ impl SynthQueue {
         let key = id(&req);
         if let Some(slot) = st.slots.get(&key).cloned() {
             if priority == Priority::Now
-                && let Some(pos) = st.pending.iter().position(|(r, _)| id(r) == key)
+                && let Some(pos) = st.pending.iter().position(|(r, _, _)| id(r) == key)
             {
-                let item = st.pending.remove(pos).unwrap();
-                st.pending.push_front(item);
+                let (r, _, slot) = st.pending.remove(pos).unwrap();
+                enqueue(&mut st.pending, (r, Priority::Now, slot));
             }
             return Ticket(slot);
         }
         let slot = Arc::new(Slot::default());
         st.slots.insert(key, slot.clone());
-        match priority {
-            Priority::Now => st.pending.push_front((req, slot.clone())),
-            Priority::Later => st.pending.push_back((req, slot.clone())),
-        }
+        enqueue(&mut st.pending, (req, priority, slot.clone()));
         drop(st);
         self.shared.work.notify_one();
         Ticket(slot)
@@ -146,7 +146,7 @@ impl SynthQueue {
     /// finished answers beyond the most recent `keep`.
     pub fn cancel_pending(&self) {
         let mut st = self.shared.state.lock().unwrap();
-        let dropped: Vec<Id> = st.pending.drain(..).map(|(r, _)| id(&r)).collect();
+        let dropped: Vec<Id> = st.pending.drain(..).map(|(r, _, _)| id(&r)).collect();
         for k in dropped {
             st.slots.remove(&k);
         }
@@ -178,7 +178,7 @@ impl Drop for SynthQueue {
 
 fn worker(s: &Shared) {
     loop {
-        let (req, slot) = {
+        let (req, priority, slot) = {
             let mut st = s.state.lock().unwrap();
             loop {
                 if st.shutdown {
@@ -191,27 +191,58 @@ fn worker(s: &Shared) {
                 st = s.work.wait(st).unwrap();
             }
         };
-        let outcome = produce(s, &req);
+        let outcome = produce(s, &req, priority);
         s.state.lock().unwrap().running -= 1;
         *slot.done.lock().unwrap() = Some(outcome);
         slot.ready.notify_all();
     }
 }
 
-fn produce(s: &Shared, req: &Request) -> Outcome {
+/// `Now` goes after the other `Now` requests, in the order asked; `Later` last.
+fn enqueue(pending: &mut VecDeque<(Request, Priority, Arc<Slot>)>, item: (Request, Priority, Arc<Slot>)) {
+    match item.1 {
+        Priority::Now => {
+            let at = pending.iter().position(|(_, p, _)| *p == Priority::Later).unwrap_or(pending.len());
+            pending.insert(at, item);
+        }
+        Priority::Later => pending.push_back(item),
+    }
+}
+
+/// Precaching waits at Fish's gate like preparing ahead, leaving a place for what plays.
+fn fish_priority(p: Priority) -> FishPriority {
+    match p {
+        Priority::Now => FishPriority::Now,
+        Priority::Later => FishPriority::Ahead,
+    }
+}
+
+/// Fish's audio on disk; else, with a key, Fish; else (or when Fish fails)
+/// Kokoro's on disk, then Kokoro; the system voice last.
+fn produce(s: &Shared, req: &Request, priority: Priority) -> Outcome {
+    let local = crate::kokoro::cache_key(&req.key);
     let (bytes, source) = if let Some(b) = s.cache.get(&req.key) {
         (b, Source::Cache)
     } else {
         let fished = match &s.fish {
-            Some(f) => f.speak(&req.text, &req.voice, &req.model),
-            None => Err(VoiceError::NoKey),
+            Some(f) if f.available() => f.speak_as(fish_priority(priority), &req.text, &req.voice, &req.model),
+            _ => Err(VoiceError::NoKey),
         };
         match fished {
             Ok(b) => {
                 let _ = s.cache.put(&req.key, &b);
                 (b, Source::Fish)
             }
-            Err(_) => (system::speak(&req.text, &req.lang)?, Source::System),
+            Err(_) => match s.cache.get(&local) {
+                Some(b) => (b, Source::Cache),
+                None => match crate::kokoro::engine().map(|k| k.speak(&req.text, &req.lang)) {
+                    Some(Ok(b)) => {
+                        let _ = s.cache.put(&local, &b);
+                        (b, Source::Local)
+                    }
+                    _ => (system::speak(&req.text, &req.lang)?, Source::System),
+                },
+            },
         }
     };
     let clip = wav::decode(&bytes)?;
@@ -289,6 +320,23 @@ mod tests {
         assert!(!Arc::ptr_eq(&a.0, &c.0));
         a.wait().unwrap();
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn what_plays_next_is_made_first_and_ahead_waits_at_fish() {
+        let mut pending = VecDeque::new();
+        let slot = Arc::new(Slot::default());
+        for (k, p) in [("later", Priority::Later), ("a", Priority::Now), ("b", Priority::Now), ("c", Priority::Now)] {
+            enqueue(&mut pending, (req(k, 1.0), p, slot.clone()));
+        }
+        // Asking `Now` for the one queued `Later` puts it after the others asked `Now`.
+        let pos = pending.iter().position(|(r, _, _)| r.key == "later").unwrap();
+        let (r, _, s) = pending.remove(pos).unwrap();
+        enqueue(&mut pending, (r, Priority::Now, s));
+        let order: Vec<_> = pending.iter().map(|(r, _, _)| r.key.as_str()).collect();
+        assert_eq!(order, ["a", "b", "c", "later"]);
+        assert_eq!(fish_priority(Priority::Now), FishPriority::Now);
+        assert_eq!(fish_priority(Priority::Later), FishPriority::Ahead);
     }
 
     #[test]

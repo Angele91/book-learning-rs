@@ -33,6 +33,9 @@ pub enum Brush {
     #[default]
     Text,
     Muted,
+    /// An entity the reader asked to see (`Layouter::marks`): its kind, which
+    /// the painter maps to the kind's colour.
+    Entity(u8),
 }
 
 impl From<Ink> for Brush {
@@ -158,6 +161,9 @@ pub type ImageSizes<'a> = &'a dyn Fn(&str) -> Option<(f32, f32)>;
 /// Long-lived shaping state: the font database and parley's scratch space.
 pub struct Layouter {
     pub fonts: FontContext,
+    /// Spans drawn bold in an entity's colour, by anchor: (bytes of the
+    /// anchor's text, kind). Set before [`Layouter::layout`], for that chapter.
+    pub marks: std::collections::HashMap<String, Vec<(Range<usize>, u8)>>,
     scratch: LayoutContext<Brush>,
     hyphenator: Option<hyphenate::Hyphenator>,
 }
@@ -172,6 +178,7 @@ impl Layouter {
     pub fn new() -> Self {
         Layouter {
             fonts: FontContext::new(),
+            marks: Default::default(),
             scratch: LayoutContext::new(),
             hyphenator: None,
         }

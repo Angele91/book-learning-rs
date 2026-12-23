@@ -15,10 +15,11 @@ use rusqlite::{Connection, OpenFlags};
 type Row = (String, String, String, usize);
 
 fn v1_db() -> Option<std::path::PathBuf> {
-    let path = std::env::var_os("BL_V1_DB").map(Into::into).unwrap_or_else(|| {
-        std::path::PathBuf::from(std::env::var("HOME").unwrap())
-            .join("Library/Application Support/book-learning/library.db")
-    });
+    // No HOME on Windows: there is no v1 there either.
+    let path: std::path::PathBuf = std::env::var_os("BL_V1_DB").map(Into::into).or_else(|| {
+        let home = std::path::PathBuf::from(std::env::var_os("HOME")?);
+        Some(home.join("Library/Application Support/book-learning/library.db"))
+    })?;
     path.exists().then_some(path)
 }
 

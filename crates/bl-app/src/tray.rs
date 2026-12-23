@@ -90,6 +90,9 @@ pub fn status_text(phase: &Phase) -> String {
         Phase::Working { title, book, books, chapter, of } => {
             format!("Entidades: «{}», libro {book}/{books}, cap. {chapter}/{of}", short(title, 40))
         }
+        Phase::Writing { title, book, books, what } => {
+            format!("Entidades: «{}», libro {book}/{books}, {what}", short(title, 40))
+        }
         Phase::Done => "Entidades: todos los libros listos".into(),
         Phase::Failed(e) => format!("Entidades: error — {}", short(e, 60)),
     }

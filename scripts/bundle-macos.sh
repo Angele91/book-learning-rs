@@ -56,5 +56,7 @@ codesign --verify --strict "$APP"
 if [ "${NO_INSTALL:-}" != 1 ]; then
   rm -rf "/Applications/$NAME.app"
   ditto "$APP" "/Applications/$NAME.app"
+  # Installed: the staging copy would show up in Spotlight as a second app.
+  rm -rf "$APP"
   echo "Installed /Applications/$NAME.app"
 fi

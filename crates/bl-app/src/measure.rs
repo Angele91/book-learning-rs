@@ -21,20 +21,7 @@ use bl_store::{Store, reading::new_id};
 /// Minutes east of UTC on this machine (v1's `-getTimezoneOffset()`).
 pub fn tz_offset_min() -> i64 {
     static TZ: OnceLock<i64> = OnceLock::new();
-    *TZ.get_or_init(|| {
-        let out = std::process::Command::new("date").arg("+%z").output().ok();
-        let s = out.and_then(|o| String::from_utf8(o.stdout).ok()).unwrap_or_default();
-        let s = s.trim();
-        // "+0130" / "-0600"
-        if s.len() == 5 {
-            let sign = if s.starts_with('-') { -1 } else { 1 };
-            let h: i64 = s[1..3].parse().unwrap_or(0);
-            let m: i64 = s[3..5].parse().unwrap_or(0);
-            sign * (h * 60 + m)
-        } else {
-            0
-        }
-    })
+    *TZ.get_or_init(|| i64::from(jiff::Zoned::now().offset().seconds()) / 60)
 }
 
 pub fn now_ms() -> i64 {

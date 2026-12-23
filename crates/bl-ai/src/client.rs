@@ -12,6 +12,7 @@
 //! the API call would (v1 measured 3-5x without a system prompt of its own).
 
 use std::io::Write;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -130,7 +131,15 @@ impl Claude {
 
     fn via_cli(&self, req: &Structured) -> Result<Value, AiError> {
         let alias = cli_alias(&self.model);
-        let mut child = Command::new("claude")
+        // An app opened from Finder has a bare PATH, without the folder
+        // `claude` installs itself in.
+        let mut dirs: Vec<PathBuf> =
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect();
+        dirs.extend(std::env::home_dir().map(|h| h.join(".local").join("bin")));
+        let program = claude_program(std::env::consts::OS, &dirs);
+        let path = std::env::join_paths(&dirs).map_err(|e| AiError::Cli(format!("PATH: {e}")))?;
+        let mut child = Command::new(program)
+            .env("PATH", path)
             .args([
                 "-p",
                 "--output-format",
@@ -167,6 +176,23 @@ impl Claude {
         }
         parse_cli(&String::from_utf8_lossy(&out.stdout))
     }
+}
+
+/// What to run as `claude`. Windows finds only `.exe` by name, and npm puts a
+/// `claude.cmd` on the PATH, which cannot take the multi-line system prompt:
+/// the `.exe` that shim runs sits under the same folder.
+fn claude_program(os: &str, dirs: &[PathBuf]) -> PathBuf {
+    if os == "windows" {
+        for dir in dirs {
+            let npm = dir.join("node_modules/@anthropic-ai/claude-code/bin/claude.exe");
+            for exe in [dir.join("claude.exe"), npm] {
+                if exe.is_file() {
+                    return exe;
+                }
+            }
+        }
+    }
+    "claude".into()
 }
 
 /// `claude-sonnet-5-5` → `sonnet`, and so on; anything else passes as is.
@@ -260,6 +286,20 @@ mod tests {
         assert_eq!(parse_cli(r#"{"type":"result","is_error":false,"result":"","structured_output":{"a":1}}"#).unwrap(), json!({"a": 1}));
         assert_eq!(parse_cli(r#"{"type":"result","is_error":false,"result":"{\"a\":2}"}"#).unwrap(), json!({"a": 2}));
         assert!(parse_cli(r#"{"type":"result","is_error":true,"result":"Not logged in"}"#).is_err());
+    }
+
+    #[test]
+    fn windows_finds_the_exe_behind_the_npm_shim() {
+        let dir = std::env::temp_dir().join(format!("bl-claude-{}", std::process::id()));
+        let npm = dir.join("node_modules/@anthropic-ai/claude-code/bin");
+        std::fs::create_dir_all(&npm).unwrap();
+        std::fs::write(npm.join("claude.exe"), b"").unwrap();
+        let dirs = [dir.clone()];
+        assert_eq!(claude_program("windows", &dirs), npm.join("claude.exe"));
+        assert_eq!(claude_program("linux", &dirs), PathBuf::from("claude"));
+        std::fs::write(dir.join("claude.exe"), b"").unwrap();
+        assert_eq!(claude_program("windows", &dirs), dir.join("claude.exe"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

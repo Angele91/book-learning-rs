@@ -13,6 +13,10 @@ pub enum Cue {
     Reward,
     Evolve,
     Chest,
+    /// A sentence highlighted while listening: quiet, under the voice.
+    Catch,
+    /// A highlight taken back.
+    Release,
 }
 
 impl Cue {
@@ -25,6 +29,8 @@ impl Cue {
             Cue::Reward => include_bytes!("../../../assets/sounds/coin-collect.wav"),
             Cue::Evolve => include_bytes!("../../../assets/sounds/power-up-7.wav"),
             Cue::Chest => include_bytes!("../../../assets/sounds/cards-pack-open-1.wav"),
+            Cue::Catch => include_bytes!("../../../assets/sounds/coin-collect.wav"),
+            Cue::Release => include_bytes!("../../../assets/sounds/hover-tick.wav"),
         }
     }
 
@@ -37,6 +43,8 @@ impl Cue {
             Cue::Reward => 0.55,
             Cue::Evolve => 0.8,
             Cue::Chest => 0.9,
+            Cue::Catch => 0.25,
+            Cue::Release => 0.2,
         }
     }
 }
@@ -57,12 +65,17 @@ impl Sounds {
     }
 
     pub fn play(&self, cue: Cue) {
+        self.play_at(cue, 1.0);
+    }
+
+    /// `cue` played faster (and so higher) by `speed`.
+    pub fn play_at(&self, cue: Cue, speed: f32) {
         let Some(sink) = &self.sink else { return };
         if self.volume <= 0.0 {
             return;
         }
         if let Ok(source) = Decoder::new(Cursor::new(cue.file())) {
-            sink.mixer().add(source.amplify(cue.gain() * self.volume));
+            sink.mixer().add(source.speed(speed).amplify(cue.gain() * self.volume));
         }
     }
 }

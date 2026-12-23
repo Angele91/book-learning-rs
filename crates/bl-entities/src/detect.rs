@@ -16,7 +16,7 @@ const CHUNK_WORDS: usize = 180;
 const BATCH: usize = 8;
 /// Spans under this are dropped by the model itself. Below every label's
 /// threshold, so the panel can still list what was found and hidden.
-const FLOOR: f32 = 0.5;
+pub const FLOOR: f32 = 0.5;
 
 pub struct Detector {
     model: GLiNER<SpanMode>,
@@ -39,7 +39,7 @@ impl Detector {
 
     /// Every mention in a chapter's blocks, for `labels`.
     pub fn chapter(&self, chapter_index: i64, blocks: &[Block], labels: &[Label]) -> Result<Vec<Mention>> {
-        let prompts: Vec<&str> = labels.iter().map(|l| l.prompt).collect();
+        let prompts: Vec<&str> = labels.iter().map(|l| l.prompt.as_ref()).collect();
         let pieces: Vec<(usize, usize, &str)> = blocks
             .iter()
             .enumerate()
