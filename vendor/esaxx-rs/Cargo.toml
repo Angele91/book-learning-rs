@@ -1,0 +1,21 @@
+# esaxx-rs 0.1.10 (https://github.com/Narsil/esaxx-rs, Apache-2.0), with one
+# change, in build.rs: see README.md here.
+[package]
+edition = "2018"
+name = "esaxx-rs"
+version = "0.1.10"
+authors = ["Nicolas Patry <patry.nicolas@protonmail.com>"]
+description = "Wrapping around sentencepiece's esaxxx library."
+license = "Apache-2.0"
+repository = "https://github.com/Narsil/esaxx-rs"
+publish = false
+
+[dependencies]
+
+[build-dependencies.cc]
+version = "1.0"
+optional = true
+
+[features]
+cpp = ["cc"]
+default = ["cpp"]

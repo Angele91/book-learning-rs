@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+exclude = ["vendor"]
 
 [workspace.package]
 version = "0.1.0"
@@ -21,3 +22,8 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+# esaxx-rs builds its C++ against the static C runtime, which does not link
+# with ONNX Runtime on Windows: vendor/esaxx-rs/README.md.
+[patch.crates-io]
+esaxx-rs = { path = "vendor/esaxx-rs" }

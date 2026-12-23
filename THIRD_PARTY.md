@@ -60,3 +60,10 @@ data folder and indexes it there. It is not part of this repository.
 - Extracted by wiktextract and published by <https://kaikki.org>. The index
   keeps only headwords, parts of speech, up to three senses and inflected
   forms.
+
+## esaxx-rs (vendored, patched)
+
+`vendor/esaxx-rs` is a copy of esaxx-rs 0.1.10 by Nicolas Patry
+(<https://github.com/Narsil/esaxx-rs>), Apache-2.0, its license in that
+folder. One change, in `build.rs`, so the app links on Windows:
+`vendor/esaxx-rs/README.md`.
