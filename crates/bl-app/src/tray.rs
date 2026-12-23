@@ -39,11 +39,13 @@ pub fn install(entities: EntityJobs, cx: &mut App) {
         Ok(i) => i,
         Err(e) => return eprintln!("tray icon: {e}"),
     };
-    let tray = TrayIconBuilder::new()
-        .with_menu(Box::new(menu))
-        .with_icon_templated(icon)
-        .with_tooltip("Book Learning")
-        .build();
+    let tray = TrayIconBuilder::new().with_menu(Box::new(menu)).with_tooltip("Book Learning");
+    // A template image (drawn in the menu bar's own colour) exists only on macOS.
+    #[cfg(target_os = "macos")]
+    let tray = tray.with_icon_templated(icon);
+    #[cfg(not(target_os = "macos"))]
+    let tray = tray.with_icon(icon);
+    let tray = tray.build();
     let tray = match tray {
         Ok(t) => t,
         Err(e) => return eprintln!("tray icon: {e}"),
